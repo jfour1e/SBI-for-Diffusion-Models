@@ -30,6 +30,10 @@ group_outputs*/
 prior_predictive_outputs*/
 posterior_update_outputs*/
 model_comparison*/
+# Hierarchical stage-2 fits/figures. Anchored with a leading slash so it does NOT
+# match the src/sbi_for_diffusion_models/hierarchical/ package.
+/hierarchical/
+ppc_svgs/
 
 # Pre-simulated corpora (large; regenerable from priors)
 corpus/
@@ -43,6 +47,11 @@ marmoset_data.csv.gz
 ALLspecies_trials_combined.csv
 *_trials_combined.csv
 *.csv.gz
+*_OGformat.csv
+new_humans_*.csv
+
+# Collaborator drops (large; do not commit)
+for_ryan_*/
 
 # Cluster job scripts
 *.sh
