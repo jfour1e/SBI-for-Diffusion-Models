@@ -17,6 +17,8 @@ Differences from the marmoset loader:
 from __future__ import annotations
 
 import math
+import os
+
 import numpy as np
 import pandas as pd
 import torch
@@ -26,6 +28,73 @@ from .run_config import PULSE_INTERVAL, T_MAX
 
 
 P_MAX = int(float(T_MAX) / float(PULSE_INTERVAL))  # 40 bins (same time discretisation)
+
+
+# ---------------------------------------------------------------------------
+# stage_cat derivation + whole-file cache
+# ---------------------------------------------------------------------------
+# `ALLspecies_trials_FINAL.csv.gz` — the authoritative, QC-filtered cohort file — does NOT
+# carry a `stage_cat` column, but the loader must still drop the leading 90/10
+# orientation block. We derive it with exactly the rule `scripts/ogformat_to_combined.py`
+# uses: the leading contiguous run of 90/10-difficulty trials is "training", everything
+# from the first non-90/10 trial onward is "test".
+#
+# This is verified, not assumed: for the two subjects that do have a ground-truth
+# `stage_cat` (GEO305 `dvu3mwo6m8`, GEO306 `h3hkdjutxh`, in
+# `new_humans_GEO305_GEO306_combined.csv`) the derivation reproduces the recorded labels
+# exactly (11/189 and 13/187 training/test).
+
+def _is_9010(pl, pr) -> bool:
+    """True if this trial is a 90/10 orientation difficulty."""
+    try:
+        vals = sorted([round(float(pl), 3), round(float(pr), 3)])
+    except (TypeError, ValueError):
+        return False
+    return vals == [0.1, 0.9]
+
+
+def derive_stage_cat(df: pd.DataFrame) -> pd.Series:
+    """`training` for the leading contiguous 90/10 block, `test` thereafter.
+
+    Operates on ONE subject's rows, already in presentation order.
+    """
+    out = []
+    in_training = True
+    for pl, pr in zip(df["probflashleft"], df["probflashright"]):
+        if in_training and _is_9010(pl, pr):
+            out.append("training")
+        else:
+            in_training = False
+            out.append("test")
+    return pd.Series(out, index=df.index, dtype=object)
+
+
+_HUMAN_CACHE: dict[tuple, pd.DataFrame] = {}
+
+
+def _load_human_frame(csv_path: str) -> pd.DataFrame:
+    """Read + cache the human rows of a trials file.
+
+    `load_human_sessions` is called once per subject, so without a cache a 111-subject run
+    re-parses the whole multi-species file 111 times (~20 s each for the gzipped FINAL
+    file). Keyed on (realpath, size, mtime) so an edited file is never served stale.
+    """
+    resolved = os.path.realpath(os.path.abspath(os.path.expanduser(csv_path)))
+    st = os.stat(resolved)
+    key = (resolved, st.st_size, st.st_mtime)
+    hit = _HUMAN_CACHE.get(key)
+    if hit is not None:
+        return hit
+    df = pd.read_csv(
+        resolved,
+        compression="infer",
+        dtype={"flashes_left": str, "flashes_right": str},
+        low_memory=False,
+    )
+    df = df[df["specie"] == "Human"].copy()
+    _HUMAN_CACHE.clear()          # only ever hold one file; these frames are large
+    _HUMAN_CACHE[key] = df
+    return df
 
 
 def _flash_string_to_human_pulses(
@@ -75,23 +144,28 @@ def load_human_sessions(
     [log_rt, choice, prev_choice_signed, prev_outcome_signed, s_1..p_max],
     so trial_dim = 4 + p_max. Without AR, trial_dim = 2 + p_max.
     """
-    df = pd.read_csv(
-        csv_path,
-        compression="infer",
-        dtype={"flashes_left": str, "flashes_right": str},
-        low_memory=False,
-    )
-    df = df[(df["specie"] == "Human") & (df["name"] == subject)].copy()
+    df_all = _load_human_frame(csv_path)
+    df = df_all[df_all["name"] == subject].copy()
     if len(df) == 0:
         raise ValueError(f"No human trials found for subject={subject!r}")
+
+    # Presentation order FIRST — `stage_cat` derivation depends on it, and so does the
+    # AR (prev_choice / prev_outcome) encoding below.
+    #
+    # `trial` is entirely NaN for 22 of the 111 subjects in ALLspecies_trials_FINAL, in
+    # which case file order is the only ordering available. A stable mergesort keeps file
+    # order for ties and for the all-NaN case; the default quicksort does not guarantee it.
+    df = df.sort_values("trial", kind="mergesort", na_position="last").reset_index(drop=True)
+
+    if "stage_cat" not in df.columns or df["stage_cat"].isna().all():
+        df["stage_cat"] = derive_stage_cat(df)
 
     if test_only:
         df = df[df["stage_cat"] == "test"]
     if drop_omissions:
         df = df[df["outcome"] != "omission"]
     df = df.dropna(subset=["rt", "choice", "correct_side", "flashes_left", "flashes_right"])
-    # Preserve presentation order using the `trial` column
-    df = df.sort_values("trial").reset_index(drop=True)
+    df = df.reset_index(drop=True)
 
     if len(df) < min_trials:
         cap_str = "all"

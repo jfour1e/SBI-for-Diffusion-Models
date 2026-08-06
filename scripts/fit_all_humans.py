@@ -46,6 +46,10 @@ from sbi_for_diffusion_models.data_simulator import (
 from sbi_for_diffusion_models.mnpe import load_npe_decoupled
 from sbi_for_diffusion_models.load_human import load_human_sessions
 from sbi_for_diffusion_models.run_config import RUN_CONFIG_PARAMS, T_MAX
+from sbi_for_diffusion_models.ppc import plot_ppc_panels
+from sbi_for_diffusion_models.provenance import (
+    assert_cohort, cohort_counts, file_provenance, parse_expect_groups,
+)
 
 cfg = RUN_CONFIG_PARAMS
 
@@ -55,10 +59,23 @@ SEED       = int(os.environ.get("SEED",   "0"))
 OUTDIR     = os.environ.get("OUTDIR",     "group_outputs_humans")
 MODEL_DIR  = os.path.expanduser(os.environ.get("MODEL_DIR", "models"))
 MODEL_NAME = os.environ.get("MODEL_NAME", "lapse_noleak_ar_human")
+_REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+# The authoritative, already-QC-filtered cohort file (`passes_our_acc_trial_QC` is True for
+# every human row it contains): 111 subjects, ASD 71 / TD 33 / PMS 7.
+#
+# The previous default pointed at `ALLspecies_trials_combined.csv`, a path that DOES NOT
+# EXIST in this repo. Every human run therefore used an unrecorded DATA_PATH override, and
+# the resulting manifest recorded no input path, so the provenance of the 206-subject fit
+# in `group_outputs_humans/` is unrecoverable. See the "Data provenance audit" section of
+# HIERARCHICAL_PLAN.md.
 DATA_PATH  = os.environ.get(
-    "DATA_PATH", "/projectnb/depaqlab/rsenne/sbi-python/SBI-for-Diffusion-Models/ALLspecies_trials_combined.csv"
+    "DATA_PATH", os.path.join(_REPO, "ALLspecies_trials_FINAL.csv.gz")
 )
 DO_PPC = int(os.environ.get("PPC", "1"))
+# Hard cohort gate. A run whose per-group subject counts differ from this stops with a
+# CohortMismatch rather than quietly fitting the wrong people. Set EXPECT_GROUPS="" to
+# disable, which is recorded in the manifest as checked=false.
+EXPECT_GROUPS_RAW = os.environ.get("EXPECT_GROUPS", "ASD=71,TD=33,PMS=7")
 
 
 def _default_model_file(model_name: str, cfg) -> str:
@@ -127,14 +144,22 @@ def simulate_from_posterior_human(posterior_samples: np.ndarray, n_ppc: int,
         for i in range(n_ppc)
     ])
     timeout_per_draw = 1.0 - hit.mean(axis=1)
-    return {
+    out = {
         "rt": rt.astype(np.float32),
         "choice": choice,
         "hit": hit,
+        "correct_side": correct_side,
+        "net_evidence": pulses.sum(axis=-1).astype(np.float32),
         "acc_per_draw": acc_per_draw,
         "p_right_per_draw": p_right_per_draw,
         "timeout_per_draw": timeout_per_draw,
     }
+    # human sim always uses the AR trial layout (cols 2,3 = prev_choice/outcome)
+    if AUTOREGRESSIVE:
+        out["choice_signed"] = (2 * choice - 1).astype(np.float32)
+        out["prev_choice"] = x_3d[..., 2].astype(np.float32)
+        out["prev_outcome"] = x_3d[..., 3].astype(np.float32)
+    return out
 
 
 def _extract_real(x_flat: torch.Tensor, P: int) -> dict:
@@ -148,51 +173,24 @@ def _extract_real(x_flat: torch.Tensor, P: int) -> dict:
     hit = rt < float(T_MAX) - 0.01
     pulse_sum = pulses.sum(axis=1)
     correct_side = (pulse_sum > 0).astype(int)
-    return {
+    out = {
         "rt": rt, "choice": choice, "hit": hit,
-        "correct_side": correct_side, "n_trials": T,
+        "correct_side": correct_side,
+        "net_evidence": pulse_sum.astype(np.float32),
+        "n_trials": T,
     }
+    if AUTOREGRESSIVE:
+        out["choice_signed"] = (2 * choice - 1).astype(np.float32)
+        out["prev_choice"] = x[:, 2].astype(np.float32)
+        out["prev_outcome"] = x[:, 3].astype(np.float32)
+    return out
 
 
 def plot_ppc(real: dict, sim: dict, label: str, outpath: str, n_ppc: int):
-    fig, axes = plt.subplots(1, 4, figsize=(18, 4))
-    real_hit = real["hit"]
-    real_acc = (real["choice"][real_hit] == real["correct_side"][real_hit]).mean() \
-        if real_hit.any() else float("nan")
-    fig.suptitle(f"PPC — {label}  (real acc={real_acc:.1%})", fontsize=12)
-
-    bins = np.linspace(0, float(T_MAX), 41)
-    real_rt_hit = real["rt"][real["hit"]]
-    sim_rt_hit  = sim["rt"].reshape(-1)[sim["hit"].reshape(-1)]
-
-    ax = axes[0]
-    ax.hist(real_rt_hit, bins=bins, density=True, alpha=0.6,
-            color="steelblue", label="Real")
-    ax.hist(sim_rt_hit, bins=bins, density=True, alpha=0.4,
-            color="tomato", label=f"PPC (n={n_ppc})")
-    ax.set_xlabel("RT (s)"); ax.set_ylabel("Density")
-    ax.set_title("RT distribution"); ax.legend(fontsize=8)
-
-    ax = axes[1]
-    ax.hist(sim["acc_per_draw"], bins=20, color="tomato", alpha=0.7, label="PPC")
-    ax.axvline(real_acc, color="steelblue", lw=2, label=f"Real ({real_acc:.2f})")
-    ax.set_xlabel("Accuracy"); ax.set_title("Accuracy"); ax.legend(fontsize=8)
-
-    ax = axes[2]
-    real_p_right = real["choice"][real_hit].mean() if real_hit.any() else np.nan
-    ax.hist(sim["p_right_per_draw"], bins=20, color="tomato", alpha=0.7, label="PPC")
-    ax.axvline(real_p_right, color="steelblue", lw=2, label=f"Real ({real_p_right:.2f})")
-    ax.set_xlabel("P(right)"); ax.set_title("Side preference"); ax.legend(fontsize=8)
-
-    ax = axes[3]
-    real_timeout = 1.0 - real_hit.mean()
-    ax.hist(sim["timeout_per_draw"], bins=20, color="tomato", alpha=0.7, label="PPC")
-    ax.axvline(real_timeout, color="steelblue", lw=2, label=f"Real ({real_timeout:.2f})")
-    ax.set_xlabel("Timeout rate"); ax.set_title("Timeout"); ax.legend(fontsize=8)
-
-    plt.tight_layout()
-    fig.savefig(outpath, dpi=130, bbox_inches="tight")
-    plt.close(fig)
+    # Shared 6-panel PPC (RT dist, RT CDF, accuracy, side pref, psychometric,
+    # AR structure). ar=AUTOREGRESSIVE gates the win-stay/lose-shift panel.
+    return plot_ppc_panels(real, sim, label=label, outpath=outpath,
+                           t_max=float(T_MAX), ar=AUTOREGRESSIVE, n_ppc=n_ppc)
 
 
 # ---------------------------------------------------------------------------
@@ -437,17 +435,47 @@ def main() -> None:
     dev = torch.device(device)
     os.makedirs(OUTDIR, exist_ok=True)
 
-    print("Reading human roster ...")
+    # --- provenance: identify the exact bytes we are about to read -------------------
+    prov = file_provenance(DATA_PATH, role="trials_csv")
+    print("Input file provenance:")
+    for k in ("path_resolved", "size_bytes", "mtime_iso", "sha256"):
+        print(f"  {k:14s} {prov[k]}")
+
+    print("\nReading human roster ...")
     df_all = pd.read_csv(DATA_PATH, compression="infer",
                         dtype={"flashes_left": str, "flashes_right": str},
                         low_memory=False)
     df_all = df_all[df_all["specie"] == "Human"]
+
+    # The FINAL file is already QC-filtered (`passes_our_acc_trial_QC` True on every row it
+    # keeps). If the column is present, require that — a file that still contains failing
+    # rows is the wrong file, and silently keeping them is how the 206-subject cohort
+    # happened.
+    qc_note = "column absent"
+    if "passes_our_acc_trial_QC" in df_all.columns:
+        n_fail = int((~df_all["passes_our_acc_trial_QC"].astype(bool)).sum())
+        if n_fail:
+            raise SystemExit(
+                f"{DATA_PATH} contains {n_fail} human rows with "
+                "passes_our_acc_trial_QC == False. Expected an already-QC-filtered file."
+            )
+        qc_note = f"all {len(df_all)} human rows pass"
+    print(f"  passes_our_acc_trial_QC: {qc_note}")
+
     roster = (df_all[["name", "group"]]
               .drop_duplicates()
               .sort_values(["group", "name"])
               .reset_index(drop=True))
-    print(f"Found {len(roster)} human subjects across groups: "
-          f"{dict(roster['group'].value_counts())}")
+    if roster["name"].duplicated().any():
+        dup = sorted(roster.loc[roster["name"].duplicated(), "name"])
+        raise SystemExit(f"subjects with more than one group label: {dup}")
+
+    roster_counts = cohort_counts(roster["group"])
+    expected = parse_expect_groups(EXPECT_GROUPS_RAW)
+    print(f"Found {len(roster)} human subjects across groups: {roster_counts}")
+    roster_check = assert_cohort(roster_counts, expected, what="human roster")
+    print(f"  cohort check: {'PASS' if roster_check['checked'] else 'SKIPPED (no expectation)'}"
+          f" against {expected}")
 
     simulate_batch_fn, prior_theta, _param_names, _model_tag, autoregressive = select_model(MODEL_NAME)
     if hasattr(prior_theta, "to"):
@@ -506,13 +534,47 @@ def main() -> None:
     plot_group_boxstrip(df, tests, os.path.join(OUTDIR, "group_box_strip.png"))
     print(f"Saved: {OUTDIR}/group_box_strip.png  (+ .svg)")
 
+    # The cohort that was actually FITTED can differ from the roster if a subject fails
+    # the loader's min_trials floor, so it is checked separately and just as hard.
+    fit_counts = cohort_counts(df["group"])
+    fit_check = assert_cohort(fit_counts, expected, what="fitted human cohort")
+    print(f"\nFitted cohort: {fit_counts} (total {len(df)}) — check "
+          f"{'PASS' if fit_check['checked'] else 'SKIPPED'}")
+    dropped = sorted(set(roster["name"]) - set(df["subject"]))
+    if dropped:
+        print(f"  WARNING: {len(dropped)} roster subjects produced no fit: {dropped}")
+
+    model_path_full = os.path.join(MODEL_DIR, MODEL_FILE)
     with open(os.path.join(OUTDIR, "manifest.json"), "w") as f:
         json.dump({
+            "script": "scripts/fit_all_humans.py",
             "model_name": MODEL_NAME,
             "model_file": MODEL_FILE,
+            # --- provenance -----------------------------------------------------------
+            "inputs": [prov, file_provenance(model_path_full, role="npe_checkpoint")],
+            "data_path": prov["path_resolved"],
+            "data_sha256": prov["sha256"],
+            "qc_column": qc_note,
+            # --- cohort ---------------------------------------------------------------
+            "roster_cohort": roster_check,
+            "fitted_cohort": fit_check,
+            "n_subjects_roster": int(len(roster)),
             "n_subjects_fit": len(results),
+            "subjects_dropped": dropped,
+            "trials_min": int(df["n_trials"].min()),
+            "trials_median": float(df["n_trials"].median()),
+            "trials_max": int(df["n_trials"].max()),
+            # --- settings -------------------------------------------------------------
+            "loader": {
+                "test_only": True, "drop_omissions": True,
+                "min_trials": 30,
+                "stage_cat": "derived (leading contiguous 90/10 block = training)"
+                             if "stage_cat" not in df_all.columns else "from file",
+            },
+            "seed": SEED,
             "n_post_samples": N_POST,
             "n_ppc_draws": N_PPC,
+            "ppc": bool(DO_PPC),
             "param_names": PARAM_NAMES,
             "groups_present": sorted(df["group"].unique().tolist()),
         }, f, indent=2)
