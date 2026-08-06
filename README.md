@@ -44,7 +44,12 @@ uv sync
    ```bash
    python scripts/fit_all_marmosets_all_stages.py
    ```
-3. **Diagnostics**:
+3. **Engaged-sessions-only refit** of the marmoset fits, plus the engaged-vs-all
+   group comparison — see [`ENGAGED_REFIT.md`](ENGAGED_REFIT.md):
+   ```bash
+   bash submit_fit_marmosets_engaged.sh
+   ```
+4. **Diagnostics**:
    - `scripts/prior_predictive_check.py` — verify the prior produces plausible
      RT / accuracy ranges before training.
    - `scripts/posterior_update_check.py` — measure per-parameter posterior

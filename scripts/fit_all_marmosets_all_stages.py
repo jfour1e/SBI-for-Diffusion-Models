@@ -25,6 +25,12 @@ Usage
     python scripts/fit_all_marmosets_all_stages.py
     OUTDIR=foo N_POST=2000 PPC_STAGES=70-30 STAGES=100-0,90-10,80-20,70-30,60-40,randomProb \
         python scripts/fit_all_marmosets_all_stages.py
+
+Engaged-sessions-only refit: point ENGAGEMENT_CSV at the per-session engagement
+labels and every cell pools only its engaged sessions. TEST_STAGES holds a stage
+out of the group-level stats without dropping it from the fits — used for 60-40,
+where a flat 62% accuracy cutoff is miscalibrated against the ~60% task ceiling.
+See submit_fit_marmosets_engaged.sh.
 """
 from __future__ import annotations
 
@@ -56,6 +62,7 @@ from sbi_for_diffusion_models.data_simulator import (
 from sbi_for_diffusion_models.mnpe import load_npe_decoupled
 from sbi_for_diffusion_models.load_marmoset import load_marmoset_sessions
 from sbi_for_diffusion_models.run_config import RUN_CONFIG_PARAMS, T_MAX
+from sbi_for_diffusion_models.ppc import plot_ppc_panels
 
 cfg = RUN_CONFIG_PARAMS
 
@@ -72,6 +79,11 @@ STAGE_P_SUCCESS = {
 STAGES_ENV  = os.environ.get("STAGES", ",".join(ALL_STAGES))
 STAGES      = [s.strip() for s in STAGES_ENV.split(",") if s.strip()]
 PPC_STAGES  = [s.strip() for s in os.environ.get("PPC_STAGES", "70-30").split(",") if s.strip()]
+# Stages fed to the group-level tests/figures. Defaults to every fit stage; set
+# this to hold a stage out of the group stats while still fitting it (e.g. 60-40,
+# where a flat accuracy cutoff is miscalibrated against the ~60% task ceiling).
+TEST_STAGES = [s.strip() for s in
+               os.environ.get("TEST_STAGES", ",".join(STAGES)).split(",") if s.strip()]
 N_POST      = int(os.environ.get("N_POST", "5000"))
 N_PPC       = int(os.environ.get("N_PPC",  "200"))
 SEED        = int(os.environ.get("SEED",   "0"))
@@ -82,6 +94,44 @@ DATA_PATH   = os.environ.get(
     "DATA_PATH", "/projectnb/ssmsvi/rsenne/data_marmoset/marmoset_data.csv.gz"
 )
 ANIMALS_FILTER = os.environ.get("ANIMALS", "").strip()
+# Per-session trial gate applied in the loader (default 64 = original behavior).
+# Set MIN_TRIALS=1 to use sessions of any length (pooling all sessions per cell).
+MIN_TRIALS = int(os.environ.get("MIN_TRIALS", "64"))
+# Minimum POOLED trials for a cell to be fit at all (default 0 = no pooled floor,
+# which reproduces the original run since every included session already had >=64).
+MIN_POOLED = int(os.environ.get("MIN_POOLED", "0"))
+# Optional per-session engagement labels. When set, only sessions with
+# engaged == True are pooled into each cell's observation (engaged-only refit).
+ENGAGEMENT_CSV = os.environ.get("ENGAGEMENT_CSV", "").strip()
+
+
+def load_engaged_sessions(csv_path: str) -> dict[tuple[str, str], set[str]]:
+    """Map (animal, stage) -> set of engaged `session_datetime` keys.
+
+    Expects the collaborator's marmoset_session_engagement.csv schema: one row per
+    session with `name`, `stage`, `session_datetime`, `engaged`. The `group` column
+    there is ignored — genotype always comes from the trial-level data so the
+    engaged and all-sessions runs share identical group labels.
+    """
+    e = pd.read_csv(csv_path)
+    missing = {"name", "stage", "session_datetime", "engaged"} - set(e.columns)
+    if missing:
+        raise ValueError(f"{csv_path} is missing required columns: {sorted(missing)}")
+    if e["engaged"].dtype == object:
+        e["engaged"] = e["engaged"].astype(str).str.strip().str.lower().isin(
+            {"true", "1", "yes", "t"}
+        )
+    dup = e.duplicated(["name", "stage", "session_datetime"]).sum()
+    if dup:
+        raise ValueError(f"{csv_path} has {dup} duplicate (name, stage, session) rows")
+    eng = e[e["engaged"].astype(bool)]
+    out: dict[tuple[str, str], set[str]] = {}
+    for (n, s), grp in eng.groupby(["name", "stage"]):
+        out[(str(n), str(s))] = set(grp["session_datetime"].astype(str))
+    print(f"Engagement labels: {len(e)} sessions, {len(eng)} engaged "
+          f"({len(eng) / max(1, len(e)):.1%}) across {len(out)} (animal, stage) cells "
+          f"[{csv_path}]")
+    return out
 
 
 def _default_model_file(model_name: str, cfg) -> str:
@@ -121,7 +171,8 @@ def simulate_from_posterior(posterior_samples: np.ndarray, n_ppc: int,
     log_tmax = math.log(T_MAX) if cfg.LOG_RT_MANUALLY else T_MAX
     trial_dim_ar = trial_feature_dim(P, ar=True)
 
-    all_rt, all_choice, all_hit, all_correct = [], [], [], []
+    all_rt, all_choice, all_hit, all_correct, all_net = [], [], [], [], []
+    all_prev_choice, all_prev_outcome = [], []
 
     if autoregressive:
         # batch all n_ppc posterior samples through one AR session simulator call
@@ -151,6 +202,9 @@ def simulate_from_posterior(posterior_samples: np.ndarray, n_ppc: int,
             all_choice.append(choice_i)
             all_hit.append(hit_i)
             all_correct.append(correct_side_i)
+            all_net.append(pulses_i.sum(axis=-1).astype(np.float32))
+            all_prev_choice.append(x_3d[i, :, 2].astype(np.float32))
+            all_prev_outcome.append(x_3d[i, :, 3].astype(np.float32))
     else:
         for i in range(n_ppc):
             th_i = theta[i].unsqueeze(0).expand(T, -1)
@@ -166,11 +220,13 @@ def simulate_from_posterior(posterior_samples: np.ndarray, n_ppc: int,
             all_choice.append(x_raw_i[:, 1].cpu().numpy().astype(np.int32))
             all_hit.append(hit_i.cpu().numpy().astype(bool))
             all_correct.append(correct_choice)
+            all_net.append(pulses.sum(dim=-1).cpu().numpy().astype(np.float32))
 
     rt           = np.stack(all_rt)
     choice       = np.stack(all_choice)
     hit          = np.stack(all_hit)
     correct_side = np.stack(all_correct)
+    net_evidence = np.stack(all_net)
 
     acc_per_draw = np.array([
         (choice[i][hit[i]] == correct_side[i][hit[i]]).mean() if hit[i].any() else np.nan
@@ -181,12 +237,18 @@ def simulate_from_posterior(posterior_samples: np.ndarray, n_ppc: int,
         for i in range(n_ppc)
     ])
     timeout_per_draw = 1.0 - hit.mean(axis=1)
-    return {
-        "rt": rt, "choice": choice, "hit": hit,
+    out = {
+        "rt": rt, "choice": choice, "hit": hit, "correct_side": correct_side,
+        "net_evidence": net_evidence,
         "acc_per_draw": acc_per_draw,
         "p_right_per_draw": p_right_per_draw,
         "timeout_per_draw": timeout_per_draw,
     }
+    if autoregressive:
+        out["choice_signed"] = (2 * choice - 1).astype(np.float32)
+        out["prev_choice"] = np.stack(all_prev_choice)
+        out["prev_outcome"] = np.stack(all_prev_outcome)
+    return out
 
 
 def _extract_real(x_flat: torch.Tensor, P: int, autoregressive: bool = False) -> dict:
@@ -200,64 +262,24 @@ def _extract_real(x_flat: torch.Tensor, P: int, autoregressive: bool = False) ->
     hit = rt < float(T_MAX) - 0.01
     pulse_sum = pulses.sum(axis=1)
     correct_side = (pulse_sum > 0).astype(int)
-    return {
+    out = {
         "rt": rt, "choice": choice, "hit": hit,
-        "correct_side": correct_side, "n_trials": T,
+        "correct_side": correct_side,
+        "net_evidence": pulse_sum.astype(np.float32),
+        "n_trials": T,
     }
+    if autoregressive:
+        out["choice_signed"] = (2 * choice - 1).astype(np.float32)
+        out["prev_choice"] = x[:, 2].astype(np.float32)
+        out["prev_outcome"] = x[:, 3].astype(np.float32)
+    return out
 
 
 def plot_ppc(real: dict, sim: dict, label: str, outpath: str, n_ppc: int):
-    fig, axes = plt.subplots(1, 5, figsize=(22, 4))
-    real_hit = real["hit"]
-    real_acc = (real["choice"][real_hit] == real["correct_side"][real_hit]).mean() \
-        if real_hit.any() else float("nan")
-    fig.suptitle(f"Posterior Predictive Check — {label}  (acc={real_acc:.1%})",
-                 fontsize=12)
-
-    bins = np.linspace(0, float(T_MAX), 41)
-    real_rt_hit = real["rt"][real["hit"]]
-    sim_rt_hit  = sim["rt"].reshape(-1)[sim["hit"].reshape(-1)]
-
-    ax = axes[0]
-    ax.hist(real_rt_hit, bins=bins, density=True, alpha=0.6,
-            color="steelblue", label="Real")
-    ax.hist(sim_rt_hit, bins=bins, density=True, alpha=0.4,
-            color="tomato", label=f"PPC (n={n_ppc})")
-    ax.set_xlabel("RT (s)"); ax.set_ylabel("Density")
-    ax.set_title("RT distribution (non-timeout)"); ax.legend(fontsize=8)
-
-    ax = axes[1]
-    for rt_arr, col, lbl in [(real_rt_hit, "steelblue", "Real"),
-                             (sim_rt_hit, "tomato", "PPC")]:
-        if len(rt_arr) == 0:
-            continue
-        s = np.sort(rt_arr)
-        ax.plot(s, np.linspace(0, 1, len(s)), color=col, label=lbl, alpha=0.8)
-    ax.set_xlabel("RT (s)"); ax.set_ylabel("Cumulative")
-    ax.set_title("Cumulative RT"); ax.legend(fontsize=8)
-
-    ax = axes[2]
-    ax.hist(sim["acc_per_draw"], bins=20, color="tomato", alpha=0.7, label="PPC")
-    ax.axvline(real_acc, color="steelblue", lw=2, label=f"Real ({real_acc:.2f})")
-    ax.set_xlabel("Accuracy"); ax.set_title("Accuracy"); ax.legend(fontsize=8)
-
-    ax = axes[3]
-    real_p_right = real["choice"][real_hit].mean() if real_hit.any() else np.nan
-    ax.hist(sim["p_right_per_draw"], bins=20, color="tomato", alpha=0.7, label="PPC")
-    ax.axvline(real_p_right, color="steelblue", lw=2,
-               label=f"Real ({real_p_right:.2f})")
-    ax.set_xlabel("P(right)"); ax.set_title("Side preference"); ax.legend(fontsize=8)
-
-    ax = axes[4]
-    real_timeout = 1.0 - real_hit.mean()
-    ax.hist(sim["timeout_per_draw"], bins=20, color="tomato", alpha=0.7, label="PPC")
-    ax.axvline(real_timeout, color="steelblue", lw=2,
-               label=f"Real ({real_timeout:.2f})")
-    ax.set_xlabel("Timeout rate"); ax.set_title("Timeout"); ax.legend(fontsize=8)
-
-    plt.tight_layout()
-    fig.savefig(outpath, dpi=130, bbox_inches="tight")
-    plt.close(fig)
+    # Shared 6-panel PPC (RT dist, RT CDF, accuracy, side pref, psychometric,
+    # AR structure). ar=AUTOREGRESSIVE gates the win-stay/lose-shift panel.
+    return plot_ppc_panels(real, sim, label=label, outpath=outpath,
+                           t_max=float(T_MAX), ar=AUTOREGRESSIVE, n_ppc=n_ppc)
 
 
 @dataclass
@@ -269,6 +291,7 @@ class CellResult:
     n_trials: int
     posterior_mean: np.ndarray
     posterior_std: np.ndarray
+    n_sessions_offered: int = -1
 
 
 def fit_one_cell(
@@ -278,6 +301,7 @@ def fit_one_cell(
     *,
     simulate_batch_fn,
     autoregressive: bool,
+    allowed_sessions: set[str] | None = None,
 ) -> CellResult | None:
     P = max_num_pulses()
     trial_dim = trial_feature_dim(P, ar=autoregressive)
@@ -286,7 +310,8 @@ def fit_one_cell(
         sessions, _meta = load_marmoset_sessions(
             csv_path=DATA_PATH, animal=animal, stage=stage,
             log_rt=bool(cfg.LOG_RT_MANUALLY), seed=SEED,
-            autoregressive=autoregressive,
+            autoregressive=autoregressive, min_trials=MIN_TRIALS,
+            allowed_sessions=allowed_sessions,
         )
     except Exception as e:
         print(f"  [skip] {animal} / {stage}: {e}")
@@ -299,6 +324,9 @@ def fit_one_cell(
         [x.reshape(-1, trial_dim) for x in sessions], dim=0
     )
     total_n = all_trials.shape[0]
+    if total_n < MIN_POOLED:
+        print(f"  [skip] {animal} / {stage}: pooled {total_n} < MIN_POOLED={MIN_POOLED}")
+        return None
     x_combined = all_trials.reshape(1, -1).to(device, dtype=torch.float32)
 
     cell_dir = os.path.join(outdir, "animals", animal, stage)
@@ -316,7 +344,11 @@ def fit_one_cell(
 
     with open(os.path.join(cell_dir, "summary.txt"), "w") as f:
         f.write(f"Animal: {animal}  Group: {group}  Stage: {stage}\n")
-        f.write(f"N sessions: {len(sessions)}  Total trials: {total_n}\n\n")
+        f.write(f"N sessions: {len(sessions)}  Total trials: {total_n}\n")
+        if allowed_sessions is not None:
+            f.write(f"Session whitelist: ENGAGED only "
+                    f"({len(allowed_sessions)} engaged of this cell's sessions)\n")
+        f.write("\n")
         for d, name in enumerate(PARAM_NAMES):
             f.write(f"  {name:8s}: mean={mean_vec[d]:.4f}  std={std_vec[d]:.4f}  "
                     f"[{np.percentile(samples[:,d],5):.4f}, "
@@ -350,6 +382,8 @@ def fit_one_cell(
         animal=animal, group=group, stage=stage,
         n_sessions=len(sessions), n_trials=total_n,
         posterior_mean=mean_vec, posterior_std=std_vec,
+        n_sessions_offered=(len(allowed_sessions) if allowed_sessions is not None
+                            else len(sessions)),
     )
 
 
@@ -644,6 +678,22 @@ def main() -> None:
     print(f"Found {len(roster)} (animal, stage) cells across "
           f"{roster['name'].nunique()} animals and {roster['stage'].nunique()} stages.")
 
+    engaged_map: dict[tuple[str, str], set[str]] | None = None
+    if ENGAGEMENT_CSV:
+        engaged_map = load_engaged_sessions(ENGAGEMENT_CSV)
+        # Every (animal, stage) cell we intend to fit must be covered by the labels,
+        # otherwise a cell with no label rows would silently fit on all sessions.
+        lab = pd.read_csv(ENGAGEMENT_CSV, usecols=["name", "stage"])
+        labelled = set(zip(lab["name"].astype(str), lab["stage"].astype(str)))
+        wanted = {(str(r["name"]), str(r["stage"])) for _, r in roster.iterrows()}
+        unlabelled = sorted(wanted - labelled)
+        if unlabelled:
+            raise RuntimeError(
+                f"{len(unlabelled)} (animal, stage) cells have no engagement label "
+                f"rows in {ENGAGEMENT_CSV}: {unlabelled[:10]}"
+            )
+        print("ENGAGED-ONLY refit: each cell pools only its engaged sessions.")
+
     simulate_batch_fn, prior_theta, _param_names, _model_tag, autoregressive = select_model(MODEL_NAME)
     if hasattr(prior_theta, "to"):
         prior_theta.to(dev)
@@ -666,6 +716,12 @@ def main() -> None:
     results: list[CellResult] = []
     for _, r in roster.iterrows():
         animal, group, stage = r["name"], r["group"], r["stage"]
+        allowed = None
+        if engaged_map is not None:
+            allowed = engaged_map.get((str(animal), str(stage)), set())
+            if not allowed:
+                print(f"  [skip] {animal} / {stage}: no engaged sessions")
+                continue
         try:
             cr = fit_one_cell(
                 animal=animal, group=group, stage=stage,
@@ -673,6 +729,7 @@ def main() -> None:
                 device=device, outdir=OUTDIR,
                 simulate_batch_fn=simulate_batch_fn,
                 autoregressive=autoregressive,
+                allowed_sessions=allowed,
             )
         except Exception:
             print(f"  [err] {animal} / {stage} failed:")
@@ -688,6 +745,8 @@ def main() -> None:
     for cr in results:
         d = dict(animal=cr.animal, group=cr.group, stage=cr.stage,
                  n_sessions=cr.n_sessions, n_trials=cr.n_trials)
+        if engaged_map is not None:
+            d["n_sessions_engaged"] = cr.n_sessions_offered
         for i, name in enumerate(PARAM_NAMES):
             d[name]         = float(cr.posterior_mean[i])
             d[f"{name}_sd"] = float(cr.posterior_std[i])
@@ -697,12 +756,22 @@ def main() -> None:
     df_means.to_csv(means_csv, index=False)
     print(f"\nSaved per-(animal,stage) means: {means_csv}")
 
-    tests_per_stage = per_stage_group_tests(df_means)
+    # Group-level stats run on TEST_STAGES only; every fit stage stays in the
+    # per-cell CSV above so a held-out stage can still be inspected by hand.
+    held_out = [s for s in STAGES if s not in TEST_STAGES]
+    if held_out:
+        print(f"Holding {held_out} out of the group-level tests and figures "
+              f"(still fit and saved per-cell).")
+    df_tests = df_means[df_means["stage"].isin(TEST_STAGES)].copy()
+    if df_tests.empty:
+        raise RuntimeError(f"No fitted cells fall in TEST_STAGES={TEST_STAGES}")
+
+    tests_per_stage = per_stage_group_tests(df_tests)
     tests_per_stage_csv = os.path.join(OUTDIR, "per_stage_group_tests.csv")
     tests_per_stage.to_csv(tests_per_stage_csv, index=False)
     print(f"Saved per-stage group tests: {tests_per_stage_csv}")
 
-    tests_xc = cross_condition_mixed_anova(df_means)
+    tests_xc = cross_condition_mixed_anova(df_tests)
     tests_xc_csv = os.path.join(OUTDIR, "cross_condition_tests.csv")
     tests_xc.to_csv(tests_xc_csv, index=False)
     print(f"Saved cross-condition mixed ANOVA: {tests_xc_csv}")
@@ -711,8 +780,8 @@ def main() -> None:
     with pd.option_context("display.max_columns", None, "display.width", 160):
         print(tests_xc.to_string(index=False, float_format=lambda v: f"{v:.4g}"))
 
-    for stage in sorted(df_means["stage"].unique()):
-        sub = df_means[df_means["stage"] == stage]
+    for stage in sorted(df_tests["stage"].unique()):
+        sub = df_tests[df_tests["stage"] == stage]
         if len(sub) < 4:
             continue
         sd = os.path.join(OUTDIR, "per_stage", stage)
@@ -725,21 +794,26 @@ def main() -> None:
         plot_pairgrid(sub, outpath=os.path.join(sd, "group_pairgrid.png"))
         plot_per_animal_bars(sub, outpath=os.path.join(sd, "per_animal_bars.png"))
 
-    plot_stage_x_group_lines(df_means, STAGES, tests_xc,
+    plot_stage_x_group_lines(df_tests, TEST_STAGES, tests_xc,
                              outpath=os.path.join(OUTDIR, "stage_x_group_lines.png"))
-    plot_stage_x_group_violins(df_means, STAGES,
+    plot_stage_x_group_violins(df_tests, TEST_STAGES,
                                outpath=os.path.join(OUTDIR, "stage_x_group_violins.png"))
 
     manifest = dict(
-        stages=STAGES, ppc_stages=PPC_STAGES,
+        stages=STAGES, test_stages=TEST_STAGES, ppc_stages=PPC_STAGES,
         n_post=N_POST, n_ppc=N_PPC, seed=SEED,
-        model_dir=MODEL_DIR, model_file=MODEL_FILE,
+        min_trials_per_session=MIN_TRIALS, min_pooled_trials=MIN_POOLED,
+        model_dir=MODEL_DIR, model_file=MODEL_FILE, model_name=MODEL_NAME,
         data_path=DATA_PATH,
+        engagement_csv=(ENGAGEMENT_CSV or None),
+        engaged_only=bool(ENGAGEMENT_CSV),
         n_cells_fit=len(results),
         n_animals=int(df_means["animal"].nunique()),
         per_stage_n=df_means.groupby("stage")["animal"].nunique().to_dict(),
         per_group_n=df_means.groupby("group")["animal"].nunique().to_dict(),
     )
+    if ENGAGEMENT_CSV:
+        manifest["engaged_sessions_used"] = int(df_means["n_sessions"].sum())
     with open(os.path.join(OUTDIR, "manifest.json"), "w") as f:
         json.dump(manifest, f, indent=2)
 

@@ -57,9 +57,14 @@ def load_marmoset_sessions(
     seed: int = 0,
     min_trials: int = 64,
     autoregressive: bool = False,
+    allowed_sessions: set[str] | None = None,
 ) -> tuple[list[Tensor], list[dict]]:
     """
     Load and preprocess marmoset behavioral data into NPE-ready session tensors.
+
+    `allowed_sessions`, if given, is a whitelist of `session_datetime` keys; every
+    other session for this (animal, stage) is dropped before any other gate. Used
+    for engaged-sessions-only refits.
 
     If `autoregressive=True`, per-trial features become
         [log_rt, choice, prev_choice_signed, prev_outcome_signed, pulse_1..P]
@@ -79,6 +84,15 @@ def load_marmoset_sessions(
 
     if len(df) == 0:
         raise ValueError(f"No trials found for animal={animal!r}, stage={stage!r}")
+
+    n_sessions_total = df["session_datetime"].nunique()
+    if allowed_sessions is not None:
+        df = df[df["session_datetime"].isin(allowed_sessions)].copy()
+        if len(df) == 0:
+            raise ValueError(
+                f"No allowed sessions for animal={animal!r}, stage={stage!r} "
+                f"({n_sessions_total} sessions present before the whitelist)"
+            )
 
     trial_dim = (4 if autoregressive else 2) + p_max
     sessions: list[Tensor] = []
@@ -145,9 +159,11 @@ def load_marmoset_sessions(
 
     cap_str = str(num_trials_per_session) if num_trials_per_session is not None else "all"
     ar_str = " AR" if autoregressive else ""
+    wl_str = (f", whitelist={len(df['session_datetime'].unique())}/{n_sessions_total}"
+              if allowed_sessions is not None else "")
     print(
         f"Loaded {len(sessions)} sessions for {animal} ({stage}){ar_str}  "
-        f"[T_per_session={cap_str}, P={p_max}, trial_dim={trial_dim}]"
+        f"[T_per_session={cap_str}, P={p_max}, trial_dim={trial_dim}{wl_str}]"
     )
     for m in session_meta:
         print(
