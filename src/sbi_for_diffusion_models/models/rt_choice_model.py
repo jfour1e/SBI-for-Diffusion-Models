@@ -40,14 +40,10 @@ def generate_pulses_torch(
     generator: Optional[torch.Generator] = None,
     return_correct_side: bool = False,
 ) -> Union[Tensor, Tuple[Tensor, Tensor]]:
-    """Torch-native pulse generator in {-1, +1} with shape (n_trials, n_pulses).
+    """Pulses in {-1, +1}, shape (n_trials, n_pulses).
 
-    p_success may be a scalar or a 1-D tensor of shape (n_trials,), supporting
-    mixed experimental conditions within a single batch.
-
-    If `return_correct_side=True`, also returns the (n_trials,) intended-correct
-    side in {-1, +1} (needed for autoregressive training to define 'previous
-    trial was correct').
+    p_success is a scalar or an (n_trials,) tensor. With `return_correct_side`, also
+    returns the (n_trials,) correct side in {-1, +1}.
     """
     if n_trials < 0 or n_pulses < 0:
         raise ValueError("n_trials and n_pulses must be >= 0")
@@ -88,18 +84,10 @@ def generate_pulses_human_torch(
     generator: Optional[torch.Generator] = None,
     return_correct_side: bool = False,
 ) -> Union[Tensor, Tuple[Tensor, Tensor]]:
-    """Human pulse generator: two independent Bernoullis per bin.
+    """Human pulses: independent right/left Bernoullis per bin with P(right) = p_success,
+    P(left) = 1 - p_success. Returns s_k = right - left in {-1, 0, +1}.
 
-    Per bin: P(right_flash=1) = p_success, P(left_flash=1) = 1 - p_success,
-    sampled independently. Returns s_k = right - left in {-1, 0, +1}.
-
-    This differs from `generate_pulses_torch` (marmoset): the marmoset random-
-    probability scheme uses a single coin flip per bin (XOR — exactly one side
-    flashes), while the human task generates the two sides independently, so
-    each bin can have neither, one, or both sides flash.
-
-    correct_side is derived from the assigned `p_success` (the intended bias),
-    NOT from realized counts: +1 if p > 0.5, -1 if p < 0.5, random at p = 0.5.
+    correct_side comes from p_success: +1 if p > 0.5, -1 if p < 0.5, random at 0.5.
     """
     if n_trials < 0 or n_pulses < 0:
         raise ValueError("n_trials and n_pulses must be >= 0")
@@ -117,9 +105,8 @@ def generate_pulses_human_torch(
         p_R = p_success.to(device=device, dtype=dtype)
     else:
         p_R = torch.full((n_trials,), float(p_success), device=device, dtype=dtype)
-    p_L = 1.0 - p_R  # complementary by Amanda's description; total rate = 1 event/bin
+    p_L = 1.0 - p_R
 
-    # Independent per-side Bernoullis per bin
     u_R = torch.rand((n_trials, n_pulses), device=device, generator=generator)
     u_L = torch.rand((n_trials, n_pulses), device=device, generator=generator)
     right_flash = (u_R < p_R.unsqueeze(1)).to(dtype)
@@ -127,7 +114,6 @@ def generate_pulses_human_torch(
     s = right_flash - left_flash  # in {-1, 0, +1}
 
     if return_correct_side:
-        # +1 if assigned p > 0.5, -1 if < 0.5, random tie-break at exactly 0.5
         tie = (p_R == 0.5)
         sign = torch.where(p_R > 0.5, torch.ones_like(p_R), -torch.ones_like(p_R))
         if tie.any():
@@ -149,48 +135,29 @@ def sample_p_success_human_cascade(
     generator: Optional[torch.Generator] = None,
     p_random_continuous_uniform: Tuple[float, float] = (0.0, 1.0),
 ) -> Tensor:
-    """Sample per-trial p_R (probflashright) using the human task's coin-flip cascade.
+    """Sample per-trial p_R via the human task's coin-flip cascade.
 
-    Cascade (each branch with 50/50 coin):
-      Flip 1: assign 70/30  OR  go to Flip 2
-      Flip 2: assign 70/30  OR  go to Flip 3
-      Flip 3: assign 60/40  OR  go to Flip 4
-      Flip 4: assign 60/40  OR  draw p_R ~ Uniform(0, 1)
-
-    Resulting (approximate) marginal:
-      P(p_R ∈ {0.3, 0.7}) = 0.75   (70/30 stages)
-      P(p_R ∈ {0.4, 0.6}) = 0.1875 (60/40 stages)
-      P(p_R continuous)   = 0.0625
-
-    Within each discrete stage, p_R is randomly assigned to the "harder" or "easier"
-    side (50/50), so 70/30 becomes p_R=0.7 half the time and p_R=0.3 the other half.
+    Up to four 50/50 flips: 70/30 if flip 1 or 2 succeeds, else 60/40 if flip 3 or 4
+    succeeds, else p_R ~ Uniform (probabilities 3/4, 3/16, 1/16). The favoured side
+    is chosen by a further coin flip.
     """
     if n_trials <= 0:
         return torch.empty((0,), device=device, dtype=dtype)
 
-    # Sample stage assignment via the cascade
     f1 = torch.rand((n_trials,), device=device, generator=generator)
     f2 = torch.rand((n_trials,), device=device, generator=generator)
     f3 = torch.rand((n_trials,), device=device, generator=generator)
     f4 = torch.rand((n_trials,), device=device, generator=generator)
 
-    # category: 0 = 70/30 (from flip 1 or 2), 1 = 60/40 (from flip 3 or 4), 2 = continuous
-    # at-flip-1 70/30 (prob 0.5)
-    # at-flip-2 70/30 (prob 0.5 * 0.5 = 0.25)
-    # at-flip-3 60/40 (prob 0.5^3 = 0.125)
-    # at-flip-4 60/40 (prob 0.5^4 = 0.0625)
-    # at-flip-4 continuous (prob 0.5^4 = 0.0625)
-    cat = torch.full((n_trials,), 2, device=device, dtype=torch.int64)  # default continuous
-    # First passing flip wins:
+    # category: 0 = 70/30, 1 = 60/40, 2 = continuous
+    cat = torch.full((n_trials,), 2, device=device, dtype=torch.int64)
     at1_70 = f1 < 0.5
     at2_70 = (~at1_70) & (f2 < 0.5)
     at3_60 = (~at1_70) & (~(f2 < 0.5)) & (f3 < 0.5)
     at4_60 = (~at1_70) & (~(f2 < 0.5)) & (~(f3 < 0.5)) & (f4 < 0.5)
-    # the rest (~6.25%) are continuous
     cat[at1_70 | at2_70] = 0
     cat[at3_60 | at4_60] = 1
 
-    # For discrete stages, random side assignment (each side preferred 50/50)
     side_coin = torch.rand((n_trials,), device=device, generator=generator)
 
     p_R = torch.empty((n_trials,), device=device, dtype=dtype)
@@ -216,7 +183,7 @@ def mask_unperceived_pulses(
     pulse_interval: float = float(PULSE_INTERVAL),
 ) -> Tensor:
     N, P = pulse_sides.shape
-    # Pulse k arrives at t = (k+1)*pulse_interval
+    # pulse k arrives at t = (k+1)*pulse_interval
     pulse_times = (torch.arange(P, device=pulse_sides.device, dtype=torch.float32) + 1) * pulse_interval
     unperceived = pulse_times.unsqueeze(0) > rt.to(pulse_sides.device).unsqueeze(1)
     out = pulse_sides.clone()
@@ -328,7 +295,7 @@ def _run_fine_ou_loop(
     delta = float(pulse_interval)
     dt0 = float(dt_internal)
 
-    # Make dt divide the pulse interval exactly to avoid drift.
+    # dt divides the pulse interval exactly
     steps_per_pulse = max(1, int(round(delta / dt0)))
     dt = delta / steps_per_pulse
 
@@ -340,45 +307,53 @@ def _run_fine_ou_loop(
 
     decay, noise_std = _ou_transition_params(lam, dt, float(mu_sensory))
 
-    a = a0_frac * B
     hit = torch.zeros((N,), dtype=torch.bool, device=device)
     choice = torch.zeros((N,), dtype=torch.int64, device=device)
     decision_time = torch.zeros((N,), dtype=dtype, device=device)
 
+    # the working set holds only running trials; `alive` maps its rows to output rows
+    alive = torch.arange(N, device=device)
+    a = a0_frac * B
+    v_w, B_w, decay_w, noise_w, lim_w = v, B, decay, noise_std, step_limit
+
+    def _retire(keep: Tensor) -> None:
+        """Drop finished rows from the working set. `keep` is a working-set bool mask."""
+        nonlocal alive, a, v_w, B_w, decay_w, noise_w, lim_w
+        alive = alive[keep]
+        a = a[keep]
+        v_w, B_w = v_w[keep], B_w[keep]
+        decay_w, noise_w, lim_w = decay_w[keep], noise_w[keep], lim_w[keep]
+
+    def _absorb(up: Tensor, lo: Tensor, t_hit: float) -> bool:
+        """Record absorbed trials and compact them out. Returns True if any remain."""
+        newly = up | lo
+        if torch.any(newly):
+            rows = alive[newly]
+            hit[rows] = True
+            # if both bounds are crossed, choice is 0
+            choice[rows] = (up & ~lo)[newly].to(torch.int64)
+            decision_time[rows] = t_hit
+            _retire(~newly)
+        return alive.numel() > 0
+
     for step in range(max_steps + 1):
-        active = (~hit) & (step < step_limit)
-        if not torch.any(active):
+        # trials reaching their step_limit stop without absorbing (timeout)
+        if not bool((lim_w > step).all()):
+            _retire(lim_w > step)
+        if alive.numel() == 0:
             break
 
         if step > 0 and step % steps_per_pulse == 0:
             k = step // steps_per_pulse - 1
             if k < P_max:
-                a = torch.where(active, a + v * s[:, k], a)
+                a = a + v_w * s[alive, k]
+                if not _absorb(a >= B_w, a <= 0.0, step * dt):
+                    break
 
-                hit_upper = active & (a >= B)
-                hit_lower = active & (a <= 0.0)
-                newly_hit = hit_upper | hit_lower
-                if torch.any(newly_hit):
-                    hit[newly_hit] = True
-                    choice[hit_upper] = 1
-                    choice[hit_lower] = 0
-                    decision_time[newly_hit] = step * dt
-
-        active = (~hit) & (step < step_limit)
-        if not torch.any(active):
-            continue
-
-        eps = torch.randn((N,), device=device, dtype=dtype)
-        a = torch.where(active, a * decay + (B / 2.0) * (1.0 - decay) + noise_std * eps, a)
-
-        hit_upper = active & (a >= B)
-        hit_lower = active & (a <= 0.0)
-        newly_hit = hit_upper | hit_lower
-        if torch.any(newly_hit):
-            hit[newly_hit] = True
-            choice[hit_upper] = 1
-            choice[hit_lower] = 0
-            decision_time[newly_hit] = (step + 1) * dt
+        eps = torch.randn((alive.numel(),), device=device, dtype=dtype)
+        a = a * decay_w + (B_w / 2.0) * (1.0 - decay_w) + noise_w * eps
+        if not _absorb(a >= B_w, a <= 0.0, (step + 1) * dt):
+            break
 
     return hit, choice, decision_time
 
@@ -465,7 +440,7 @@ def simulate_rt_choice_batch_noleak(
     p_success: Union[float, Tensor] = cfg.P_SUCCESS,
     pulse_generator: Optional[torch.Generator] = None,
 ) -> Tuple[Tensor, Tensor, Tensor]:
-    """No-leak variant: theta = [a0, v, B, tau]. Equivalent to lam=0 (pure Brownian)."""
+    """No-leak variant: theta = [a0, v, B, tau], lam fixed at 0."""
     if theta.ndim == 1:
         theta = theta.view(1, -1)
     if theta.shape[-1] != 4:
@@ -486,12 +461,7 @@ def apply_ar_bias_to_a0(
     prev_choice_signed: Tensor,
     prev_outcome_signed: Tensor,
 ) -> Tensor:
-    """Win-stay/lose-shift bias on the starting point.
-
-    delta = (w_corr if prev outcome correct else w_err) * prev_choice_signed
-    a0_eff = clamp(a0 + delta, 0, 1)
-    First trials (prev_choice_signed == 0) get zero shift naturally.
-    """
+    """a0_eff = clamp(a0 + (w_corr if prev correct else w_err) * prev_choice_signed, 0, 1)."""
     is_correct = prev_outcome_signed > 0
     w_signed = torch.where(is_correct, w_corr, w_err)
     delta = w_signed * prev_choice_signed
@@ -510,8 +480,8 @@ def simulate_rt_choice_batch_ar(
 ) -> Tuple[Tensor, Tensor, Tensor]:
     """AR variant: theta = [a0, lam, v, B, tau, w_corr, w_err].
 
-    prev_choice_signed, prev_outcome_signed: (N,) tensors in {-1, 0, +1}; 0
-    means 'no previous trial'. Default to all zeros (no AR effect; matches base).
+    prev_choice_signed, prev_outcome_signed: (N,) tensors in {-1, 0, +1}; 0 means
+    no previous trial. Default to zeros.
     """
     if theta.ndim == 1:
         theta = theta.view(1, -1)

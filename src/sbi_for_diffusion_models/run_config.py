@@ -3,21 +3,10 @@ import os
 from dataclasses import dataclass, field
 from typing import Tuple
 
-# ---------------------------------------------------------------------------
-# Task timescale (species-dependent)
-#
-# T_MAX and PULSE_INTERVAL are module-level globals read at call-time across the
-# simulator, loaders, and embedding-net sizing (P = T_MAX / PULSE_INTERVAL).
-# They are NOT stored per-run in the dataclass historically, so a model trained
-# for one species must be loaded with the matching timescale in the environment.
-#
-# Presets (set SPECIES=marmoset|human|mouse), overridable individually:
-#   marmoset/human : 4 Hz schedule, 250 ms pulses, 10 s cap  -> P = 40
-#   mouse          : 10 Hz schedule, 100 ms pulses, 5 s cap   -> P = 50
-#
-# Explicit env vars T_MAX / PULSE_INTERVAL / P_SUCCESS_TRAIN_VALUES override the
-# preset. With nothing set, defaults are the marmoset values (backward compatible).
-# ---------------------------------------------------------------------------
+# Task timescale, chosen by SPECIES (default marmoset); T_MAX, PULSE_INTERVAL and
+# P_SUCCESS_TRAIN_VALUES env vars override the preset. P = T_MAX / PULSE_INTERVAL.
+# These module globals are read at call time, so they must match between training
+# and fitting.
 
 _SPECIES_PRESETS = {
     "marmoset": dict(T_MAX=10.0, PULSE_INTERVAL=0.25,
@@ -39,6 +28,16 @@ _preset = _SPECIES_PRESETS[SPECIES]
 def _env_float(name: str, default: float) -> float:
     val = os.environ.get(name)
     return float(val) if val not in (None, "") else float(default)
+
+
+def _env_int(name: str, default: int) -> int:
+    val = os.environ.get(name)
+    return int(val) if val not in (None, "") else int(default)
+
+
+def _env_str(name: str, default: str) -> str:
+    val = os.environ.get(name)
+    return str(val).strip() if val not in (None, "") else str(default)
 
 
 def _env_p_success(name: str, default: Tuple[float, ...]) -> Tuple[float, ...]:
@@ -70,9 +69,7 @@ class RunConfig:
         )
     )
 
-    # Task timescale recorded for checkpoint provenance (mirrors module globals
-    # at construction time). Fit scripts can assert these match the loaded
-    # environment so a mouse checkpoint is never silently fed a marmoset P.
+    # copy of the module-level timescale, saved with checkpoints
     SPECIES: str = SPECIES
     T_MAX: float = T_MAX
     PULSE_INTERVAL: float = PULSE_INTERVAL
@@ -88,7 +85,21 @@ class RunConfig:
     NPE_NUM_BINS: int = 12
     NPE_SESSIONS_PER_STEP: int = 256
     NPE_NUM_STEPS: int = 10000
-    NPE_LR: float = 3e-4
+    NPE_LR: float = field(default_factory=lambda: _env_float("NPE_LR", 3e-4))
+
+    # LR schedule: "constant" (no scheduler) or "cosine" (linear warmup over
+    # NPE_LR_WARMUP_STEPS, then cosine decay to NPE_LR_MIN at step
+    # NPE_LR_COSINE_STEPS; 0 means the number of training steps).
+    NPE_LR_SCHEDULE: str = field(
+        default_factory=lambda: _env_str("NPE_LR_SCHEDULE", "constant")
+    )
+    NPE_LR_WARMUP_STEPS: int = field(
+        default_factory=lambda: _env_int("NPE_LR_WARMUP_STEPS", 0)
+    )
+    NPE_LR_MIN: float = field(default_factory=lambda: _env_float("NPE_LR_MIN", 0.0))
+    NPE_LR_COSINE_STEPS: int = field(
+        default_factory=lambda: _env_int("NPE_LR_COSINE_STEPS", 0)
+    )
 
     NPE_TRIAL_NET_HIDDEN: int = 256
     NPE_TRIAL_NET_LAYERS: int = 4

@@ -1,0 +1,38 @@
+
+================ HUMAN ================
+REAL  (n=111 subjects)   acc_p10=0.665  acc_median=0.794  acc_p90=0.889  frac_chance=0.000  rt_mean=1.988  rt_median=1.581  sess_mrt_p10=1.067  sess_mrt_median=1.818  sess_mrt_p90=3.144
+
+v1_old   lapse_noleak_ar_human  (N=400 x T=200)
+   acc     acc_p10=0.623  acc_median=0.729  acc_p90=0.819  acc_mean=0.723  frac_chance=0.068
+   rt      rt_mean=1.401  rt_median=1.013  sess_mrt_p10=0.837  sess_mrt_median=1.312  sess_mrt_p90=2.112
+   timeout timeout_rate=0.000  timeout_p90_per_session=0.000
+   theta median a0=0.517, v=1.031, B=2.753, tau=0.499, p_lapse=0.045, w_corr=-0.013, w_err=-0.008
+   GATE    real_median_inside_sim_p10_p90=PASS  sim_median_inside_real_p10_p90=PASS  chance_rate_ok=PASS  real_rt_median_inside_sim_sess_range=PASS  timeouts_ok=PASS  pass=PASS
+
+v2_new   lapse_noleak_ar_human_v2  (N=400 x T=200)
+   acc     acc_p10=0.608  acc_median=0.759  acc_p90=0.920  acc_mean=0.758  frac_chance=0.092
+   rt      rt_mean=2.200  rt_median=1.421  sess_mrt_p10=0.856  sess_mrt_median=1.807  sess_mrt_p90=4.134
+   timeout timeout_rate=0.000  timeout_p90_per_session=0.000
+   theta median a0=0.501, v=0.564, B=2.921, tau=0.545, p_lapse=0.026, w_corr=0.046, w_err=-0.096
+   GATE    real_median_inside_sim_p10_p90=PASS  sim_median_inside_real_p10_p90=PASS  chance_rate_ok=PASS  real_rt_median_inside_sim_sess_range=PASS  timeouts_ok=PASS  pass=PASS
+
+================ MARMOSET ================
+REAL  (n=287 cells)   acc_p10=0.603  acc_median=0.803  acc_p90=0.961  frac_chance=0.098  rt_mean=2.717  rt_median=2.239  sess_mrt_p10=2.146  sess_mrt_median=2.858  sess_mrt_p90=3.783
+
+v1_old   lapse_noleak_ar  (N=400 x T=512)
+   acc     acc_p10=0.579  acc_median=0.719  acc_p90=0.928  acc_mean=0.740  frac_chance=0.172
+   rt      rt_mean=1.199  rt_median=0.886  sess_mrt_p10=0.659  sess_mrt_median=1.168  sess_mrt_p90=1.721
+   timeout timeout_rate=0.000  timeout_p90_per_session=0.000
+   theta median a0=0.491, v=1.011, B=2.610, tau=0.479, p_lapse=0.046, w_corr=0.015, w_err=-0.008
+   GATE    real_median_inside_sim_p10_p90=PASS  sim_median_inside_real_p10_p90=PASS  chance_rate_ok=PASS  real_rt_median_inside_sim_sess_range=FAIL  timeouts_ok=PASS  pass=FAIL
+
+v2_new   lapse_noleak_ar_v2  (N=400 x T=512)
+   acc     acc_p10=0.591  acc_median=0.761  acc_p90=0.941  acc_mean=0.763  frac_chance=0.125
+   rt      rt_mean=2.934  rt_median=2.202  sess_mrt_p10=1.667  sess_mrt_median=2.815  sess_mrt_p90=4.361
+   timeout timeout_rate=0.000  timeout_p90_per_session=0.000
+   theta median a0=0.511, v=0.270, B=3.794, tau=0.722, p_lapse=0.064, w_corr=0.066, w_err=0.023
+   GATE    real_median_inside_sim_p10_p90=PASS  sim_median_inside_real_p10_p90=PASS  chance_rate_ok=PASS  real_rt_median_inside_sim_sess_range=PASS  timeouts_ok=PASS  pass=PASS
+
+Wrote /projectnb/depaqlab/rsenne/sbi-python/SBI-for-Diffusion-Models/prior_v2/prior_predictive_compare.json
+
+OVERALL v2 GATE: PASS

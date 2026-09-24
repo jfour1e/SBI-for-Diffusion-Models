@@ -1,0 +1,105 @@
+
+===== HUMAN  (n=111) =====
+  param     kind   z_mean  sd_fitted  noise_rms  sigma_between  noise_frac  var_ratio_med  old_loc  old_scale  new_loc  new_scale       binding  offset_old_sd  ratio_old  worst_unit_z_old  worst_unit_z_new
+     a0  sigmoid    0.006      0.150      0.081          0.126       0.292          0.025    0.000      0.500    0.006      0.250    narrow_cap          0.013      0.300             1.096             2.216
+      v      exp   -0.580      0.385      0.121          0.366       0.098          0.038    0.000      0.500   -0.580      0.549    population         -1.161      0.771             3.572             2.196
+      B      exp    1.124      0.443      0.064          0.439       0.021          0.026    1.000      0.350    1.124      0.658    population          0.354      1.267             3.394             1.616
+    tau  sigmoid    0.107      0.952      0.361          0.881       0.143          0.008    0.000      1.500    0.107      1.553      coverage          0.071      0.635             2.333             2.322
+p_lapse  sigmoid   -3.696      0.369      0.569          0.000       2.376          0.651   -3.000      0.700   -3.696      0.817 weak_deshrink         -0.994      0.528             2.320             1.384
+ w_corr identity    0.048      0.053      0.023          0.048       0.192          0.008    0.000      0.250    0.048      0.125    narrow_cap          0.194      0.212             0.827             1.268
+  w_err identity   -0.077      0.134      0.058          0.121       0.190          0.031    0.000      0.250   -0.077      0.213      coverage         -0.308      0.536             2.283             2.318
+
+  constrained-space medians / 95% intervals, observed natural range
+  param  old_median  old_lo95  old_hi95  new_median  new_lo95  new_hi95   nat_min   nat_max
+     a0      0.5000    0.2729    0.7271      0.5016    0.3814    0.6216    0.3664    0.5786
+      v      1.0000    0.3753    2.6644      0.5597    0.1909    1.6415    0.1676    0.9879
+      B      2.7183    1.3689    5.3978      3.0774    0.8469   11.1823    1.2576    8.9158
+    tau      0.5000    0.0502    0.9498      0.5268    0.0504    0.9590    0.0293    0.9630
+p_lapse      0.0474    0.0125    0.1641      0.0242    0.0050    0.1096    0.0097    0.0714
+ w_corr      0.0000   -0.4900    0.4900      0.0484   -0.1966    0.2934   -0.0334    0.2068
+  w_err      0.0000   -0.4900    0.4900     -0.0771   -0.4945    0.3403   -0.5707    0.3259
+
+===== MARMOSET  (n=287) =====
+  param     kind   z_mean  sd_fitted  noise_rms  sigma_between  noise_frac  var_ratio_med  old_loc  old_scale  new_loc  new_scale    binding  offset_old_sd  ratio_old  worst_unit_z_old  worst_unit_z_new
+     a0  sigmoid    0.050      0.481      0.103          0.470       0.046          0.027    0.000      0.500    0.050      0.704 population          0.099      0.961             2.859             1.959
+      v      exp   -1.304      0.281      0.224          0.170       0.633          0.070    0.000      0.500   -1.304      0.395   coverage         -2.608      0.563             4.340             2.194
+      B      exp    1.328      0.255      0.079          0.243       0.096          0.024    1.000      0.350    1.328      0.426   coverage          0.936      0.730             3.961             2.488
+    tau  sigmoid    0.962      0.675      0.316          0.597       0.219          0.023    0.000      1.500    0.962      0.895 population          0.642      0.450             2.051             2.361
+p_lapse  sigmoid   -2.652      0.756      0.588          0.475       0.605          0.643   -3.000      0.700   -2.652      1.166 worst_case          0.497      1.080             3.668             2.500
+ w_corr identity    0.073      0.066      0.038          0.054       0.327          0.005    0.000      0.250    0.073      0.125 narrow_cap          0.294      0.265             1.321             2.055
+  w_err identity    0.013      0.071      0.072          0.000       1.013          0.030    0.000      0.250    0.013      0.125 narrow_cap          0.052      0.285             1.128             2.151
+
+  constrained-space medians / 95% intervals, observed natural range
+  param  old_median  old_lo95  old_hi95  new_median  new_lo95  new_hi95   nat_min   nat_max
+     a0      0.5000    0.2729    0.7271      0.5124    0.2090    0.8069    0.2283    0.8068
+      v      1.0000    0.3753    2.6644      0.2714    0.1252    0.5880    0.1142    0.5972
+      B      2.7183    1.3689    5.3978      3.7719    1.6382    8.6846    2.2572   10.8727
+    tau      0.5000    0.0502    0.9498      0.7236    0.3116    0.9380    0.3174    0.9559
+p_lapse      0.0474    0.0125    0.1641      0.0659    0.0071    0.4094    0.0038    0.2744
+ w_corr      0.0000   -0.4900    0.4900      0.0734   -0.1716    0.3184   -0.1292    0.3303
+  w_err      0.0000   -0.4900    0.4900      0.0130   -0.2320    0.2580   -0.1854    0.2819
+
+PRIOR_SPEC_V2 = {
+  "human": {
+    "a0": [
+      0.0063,
+      0.25
+    ],
+    "v": [
+      -0.5803,
+      0.549
+    ],
+    "B": [
+      1.1241,
+      0.6584
+    ],
+    "tau": [
+      0.1072,
+      1.5531
+    ],
+    "p_lapse": [
+      -3.6957,
+      0.8169
+    ],
+    "w_corr": [
+      0.0484,
+      0.125
+    ],
+    "w_err": [
+      -0.0771,
+      0.213
+    ]
+  },
+  "marmoset": {
+    "a0": [
+      0.0497,
+      0.7044
+    ],
+    "v": [
+      -1.3042,
+      0.3946
+    ],
+    "B": [
+      1.3276,
+      0.4256
+    ],
+    "tau": [
+      0.9623,
+      0.8954
+    ],
+    "p_lapse": [
+      -2.6519,
+      1.1662
+    ],
+    "w_corr": [
+      0.0734,
+      0.125
+    ],
+    "w_err": [
+      0.013,
+      0.125
+    ]
+  }
+}
+
+Wrote /projectnb/depaqlab/rsenne/sbi-python/SBI-for-Diffusion-Models/prior_v2/prior_v2_derivation.csv and prior_v2_spec.json

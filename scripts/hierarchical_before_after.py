@@ -1,17 +1,7 @@
 #!/usr/bin/env python
-"""Before/after table: every stage-2 contrast on the OLD cohort vs the CORRECTED one.
+"""Side-by-side table of stage-2 contrasts from two human fits (BEFORE vs AFTER).
 
-The human hierarchical result was computed on 206 subjects (ASD 145 / TD 51 / PMS 10). The
-correct cohort — the one `ALLspecies_trials_FINAL.csv.gz` defines via
-`passes_our_acc_trial_QC` — is 111 (ASD 71 / TD 33 / PMS 7). This script puts the two side
-by side and marks, for every contrast, whether it SURVIVES.
-
-"Survives" is deliberately strict and is decided on the corrected fit alone:
-an effect survives iff its 95% CrI still excludes zero AND its median has the same sign.
-A contrast that was credible before and is not now is a LOSS and is labelled as one; no
-softening, no "trend toward". Contrasts that appear only in the corrected fit are labelled
-NEW — they are not confirmations of anything and should be treated as newly generated
-hypotheses, since they were not predicted in advance.
+A contrast "survives" if its 95% CrI excludes zero in both fits with the same median sign.
 
 Usage
 -----
@@ -31,8 +21,6 @@ OUT = os.environ.get("OUT", "hierarchical/before_after")
 
 PARAM_ORDER = ["a0", "v", "B", "tau", "p_lapse", "w_corr", "w_err"]
 
-# The five mean contrasts plus the variability claims that Task 3 put forward as the
-# grant headline. Tracked explicitly so a disappearance cannot be lost in a big table.
 HEADLINE = [
     ("mean", "ASD", "v", "ASD drift down"),
     ("mean", "ASD", "w_corr", "ASD post-correct bias up"),

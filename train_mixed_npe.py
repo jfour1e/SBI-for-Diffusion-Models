@@ -1,12 +1,15 @@
 #!/usr/bin/env python
-"""Fit one amortized NPE network on a mixture of p_success conditions.
-
-Train-only; consume the resulting checkpoint with an inference script that
-calls `load_npe` (e.g. scripts/fit_all_marmosets_all_stages.py).
+"""Train one NPE network on a mixture of p_success conditions, simulating online.
 
 Environment overrides:
   MODEL_NAME, SEED, NPE_NUM_STEPS, NPE_PATIENCE, CHECKPOINT_EVERY,
   MODEL_DIR, RESUME_FROM, DO_SBC, SBC_OUTDIR.
+Read from run_config.py via the environment: NPE_LR, SPECIES,
+NUM_TRIALS_OBS (ignored for models with a task T override), T_MAX,
+PULSE_INTERVAL, P_SUCCESS_TRAIN_VALUES.
+
+The output filename depends only on MODEL_NAME and P_SUCCESS_TRAIN_VALUES, so set
+MODEL_DIR for a fine-tune run to avoid overwriting the source checkpoint.
 """
 from __future__ import annotations
 
@@ -19,7 +22,7 @@ import torch
 
 torch.distributions.Distribution.set_default_validate_args(False)
 
-from sbi_for_diffusion_models.model_specs import select_model
+from sbi_for_diffusion_models.model_specs import select_model, simulation_overrides_for
 from sbi_for_diffusion_models.mnpe import train_npe_session, run_sbc_npe
 from sbi_for_diffusion_models.run_config import RUN_CONFIG_PARAMS
 
@@ -51,12 +54,20 @@ def main():
     device = "cuda" if torch.cuda.is_available() else "cpu"
     simulate_batch_fn, prior_theta, param_names, model_tag, autoregressive = select_model(MODEL_NAME)
 
-    cfg = replace(
-        RUN_CONFIG_PARAMS,
+    # Task-specific simulation overrides (human: T=200, pulse generator, per-trial p_R).
+    overrides = simulation_overrides_for(MODEL_NAME)
+    T_override = overrides.get("num_trials_per_session")
+    pulse_generator_fn = overrides.get("pulse_generator_fn")
+    p_success_per_trial_fn = overrides.get("p_success_per_trial_fn")
+
+    cfg_kwargs = dict(
         NPE_NUM_STEPS=NPE_NUM_STEPS,
         NPE_VAL_PATIENCE=NPE_PATIENCE,
         AUTOREGRESSIVE=autoregressive,
     )
+    if T_override is not None:
+        cfg_kwargs["NUM_TRIALS_OBS"] = int(T_override)
+    cfg = replace(RUN_CONFIG_PARAMS, **cfg_kwargs)
 
     final_path = _mixed_model_path(cfg, model_tag)
     latest_path = _mixed_model_path(cfg, model_tag, suffix="_latest")
@@ -65,8 +76,13 @@ def main():
     print(f"Device:           {device}")
     print(f"Model:            {MODEL_NAME} ({model_tag}, ar={autoregressive})")
     print(f"Train values:     {cfg.P_SUCCESS_TRAIN_VALUES}")
+    print(f"Trials/session:   {cfg.NUM_TRIALS_OBS}"
+          f"{' (task override)' if T_override is not None else ''}")
+    print(f"Overrides:        pulse_generator={getattr(pulse_generator_fn, '__name__', None)}, "
+          f"p_success_per_trial={getattr(p_success_per_trial_fn, '__name__', None)}")
     print(f"Steps:            {cfg.NPE_NUM_STEPS} (val patience={cfg.NPE_VAL_PATIENCE})")
     print(f"Sessions/step:    {cfg.NPE_SESSIONS_PER_STEP}")
+    print(f"Val sessions:     {cfg.NPE_VAL_SESSIONS} (fresh sims, every {cfg.NPE_VAL_EVERY} steps)")
     print(f"LR:               {cfg.NPE_LR}")
     print(f"Checkpoint every: {CHECKPOINT_EVERY} steps -> {latest_path}")
     print(f"Final path:       {final_path}")
@@ -83,6 +99,8 @@ def main():
         checkpoint_path=latest_path,
         checkpoint_every=CHECKPOINT_EVERY,
         autoregressive=autoregressive,
+        pulse_generator_fn=pulse_generator_fn,
+        p_success_per_trial_fn=p_success_per_trial_fn,
     )
     elapsed = time.time() - t0
     print(f"\n[TRAIN] finished in {elapsed / 60:.1f} min")

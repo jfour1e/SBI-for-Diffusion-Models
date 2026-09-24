@@ -1,10 +1,4 @@
-"""Load saved NPE posteriors into stage-1 `UnitStats`, per species.
-
-Humans are complete already: `scripts/fit_all_humans.py` wrote one posterior per subject.
-Marmosets get one posterior per SESSION from `scripts/fit_marmoset_sessions.py` (Task 4 of
-HIERARCHICAL_PLAN.md); `load_marmoset_session_units` reads those the same way
-`load_human_units` reads the human ones, so both species enter stage 2 identically.
-"""
+"""Load saved NPE posteriors into stage-1 `UnitStats` (one per human subject or marmoset session)."""
 from __future__ import annotations
 
 import os
@@ -23,10 +17,7 @@ _WS = re.compile(r"\s+")
 def _resolve_prior(spec: HierarchySpec, drop_params):
     """(prior, column indices) after optionally dropping dimensions.
 
-    `drop_params` powers the 6-dimensional sensitivity arm of HIERARCHICAL_PLAN.md
-    (dropping `p_lapse`, which the marmoset data barely constrain). The drop happens on the
-    POSTERIOR SAMPLES, before the Gaussian summary and the prior division, so what is fitted
-    is the honest marginal in the remaining dimensions.
+    Dropped columns are removed from the posterior samples before the Gaussian summary.
     """
     prior = spec.prior()
     drop = tuple(drop_params or ())
@@ -40,13 +31,7 @@ def _resolve_prior(spec: HierarchySpec, drop_params):
 
 
 def session_dirname(session_datetime: str) -> str:
-    """Directory name for one session's posterior.
-
-    A handful of marmoset `session_datetime` keys carry runs of internal whitespace
-    (e.g. `20-Dec-2023-   09-32-59`), so the raw key is not a pleasant directory name.
-    Whitespace runs collapse to a single `_`; everything else is left alone so the mapping
-    stays obvious. Writer and reader must both go through this function.
-    """
+    """Directory name for one session's posterior (whitespace runs -> `_`)."""
     return _WS.sub("_", str(session_datetime).strip())
 
 
@@ -61,13 +46,8 @@ def load_human_units(
     require_groups: bool = True,
     drop_params: tuple[str, ...] = (),
 ) -> list[UnitStats]:
-    """Read `group_outputs_humans/` into one UnitStats per subject.
-
-    Expects `<outdir>/<subjects_csv>` for the group labels and
-    `<outdir>/subjects/<id>/posterior.npy` for the samples. Every subject in the CSV must
-    have a posterior file — a missing one is an error, not a silent skip, because dropping
-    subjects would quietly change the group n.
-    """
+    """Read `<outdir>/<subjects_csv>` and `<outdir>/subjects/<id>/posterior.npy` into
+    one UnitStats per subject. A missing posterior raises."""
     prior, keep_idx = _resolve_prior(spec, drop_params)
     csv_path = os.path.join(outdir, subjects_csv)
     if not os.path.exists(csv_path):
@@ -121,18 +101,9 @@ def load_marmoset_session_units(
     min_trials: int = 0,
     drop_params: tuple[str, ...] = (),
 ) -> list[UnitStats]:
-    """Read `group_outputs_sessions/` into one UnitStats per marmoset SESSION.
-
-    Mirrors `load_human_units`. Expects `<outdir>/<sessions_csv>` for the identifiers and
-    `<outdir>/animals/<animal>/<stage>/<session_dirname>/posterior.npy` for the samples.
-    Every row of the CSV must have a posterior file — a missing one is an error, not a
-    silent skip, because dropping sessions would quietly change the design.
-
-    `min_trials` exists only for the sensitivity arms of HIERARCHICAL_PLAN.md (floors of
-    0 / 20 / 50). The default is 0: stage 1 deliberately fits every session and lets the
-    hierarchy down-weight the short ones through a wide `S_tilde`, rather than deleting
-    real information. Each unit's meta carries `n_trials` so the floor can be applied here
-    instead of being baked into the fits.
+    """Read `<outdir>/<sessions_csv>` and
+    `<outdir>/animals/<animal>/<stage>/<session_dirname>/posterior.npy` into one UnitStats
+    per marmoset session. A missing posterior raises; `min_trials` drops short sessions.
 
     meta per unit: animal, group, stage, session_datetime, engaged, n_trials, accuracy.
     """
@@ -208,9 +179,8 @@ def units_to_arrays(
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[str]]:
     """Stack units into stage-2 inputs.
 
-    Returns (m_obs (N,D), S_obs (N,D,D), group_idx (N,), group_labels_present).
-    Group indices follow the spec's `group_labels` order, with the reference group first in
-    the contrast machinery — so index order is stable across runs and species.
+    Returns (m_obs (N,D), S_obs (N,D,D), group_idx (N,), group_labels_present), with
+    group indices in the spec's `group_labels` order.
     """
     labels = [g for g in spec.group_labels
               if any(u.meta.get("group") == g for u in units)]
@@ -231,13 +201,7 @@ def units_to_arrays(
 
 @dataclass(frozen=True)
 class Design:
-    """Everything the three-level model indexes on, built once from the stage-1 units.
-
-    The index vectors are the single most dangerous thing in this analysis to get wrong —
-    a misaligned `animal_idx` or `stage_idx` silently produces a plausible-looking but
-    meaningless contrast. So they are built HERE, from each unit's own metadata, and
-    `check()` re-derives them independently and asserts they agree.
-    """
+    """Arrays and index vectors for the three-level model, built from the stage-1 units."""
 
     m_obs: np.ndarray                 # (N, D)
     S_obs: np.ndarray                 # (N, D, D)
@@ -279,7 +243,7 @@ class Design:
         return self.group_labels.index(reference_group)
 
     def cell_counts(self) -> pd.DataFrame:
-        """Sessions per (group, stage) and per (animal, stage) — the design, made visible."""
+        """One row per session with its animal, group and stage labels."""
         return pd.DataFrame(dict(
             animal=[self.animal_labels[a] for a in self.animal_idx],
             group=[self.group_labels[g] for g in self.session_group_idx],
@@ -287,11 +251,8 @@ class Design:
         ))
 
     def check(self, units: list[UnitStats]) -> None:
-        """Independently re-derive the indices from `units` and assert they match.
-
-        Cheap, and it is the check that stands between an indexing bug and a wrong grant
-        claim. Also verifies every animal maps to exactly one group.
-        """
+        """Re-derive the indices from `units` and assert they match; also checks each
+        animal maps to one group."""
         if len(units) != self.n_sessions:
             raise AssertionError(f"{len(units)} units but {self.n_sessions} rows")
         for i, u in enumerate(units):
@@ -316,10 +277,8 @@ def units_to_design(
 ) -> Design:
     """Stack units into the three-level model's inputs.
 
-    Group order follows the spec (so the reference group's index is stable across runs);
-    stage order follows `spec.stage_levels`; animals are sorted by name. Levels that no unit
-    uses are dropped, so a sensitivity arm that filters sessions cannot end up with an empty
-    stage that the sum-to-zero constraint would then be defined over.
+    Group and stage order follow the spec, animals are sorted by name, and unused levels
+    are dropped.
     """
     if not spec.has_subject_level:
         raise ValueError(

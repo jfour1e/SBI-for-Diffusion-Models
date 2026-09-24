@@ -1,11 +1,6 @@
-"""Group contrasts, variability contrasts, and shrinkage-corrected per-unit estimates.
+"""Group contrasts, variability contrasts, and shrinkage estimates from posterior draws.
 
-Sign convention throughout: a contrast is `non-reference minus reference`, so positive means
-the non-reference group (Shank3, ASD, PMS) is HIGHER. This matches the existing frequentist
-scripts, which report Shank3 - WT, so the two analyses can be compared directly.
-
-Everything here consumes posterior draws, so uncertainty propagates rather than being
-recomputed from point estimates.
+Contrasts are non-reference minus reference.
 """
 from __future__ import annotations
 
@@ -24,8 +19,6 @@ def _summarise(draws: np.ndarray, prefix: str = "") -> dict:
         f"{prefix}lo95": float(lo),
         f"{prefix}hi95": float(hi),
         f"{prefix}p_positive": p_pos,
-        # Two-sided "probability of direction": how lopsided the posterior is, on a scale
-        # where 0.5 is no evidence and 1.0 is all mass on one side.
         f"{prefix}p_direction": float(max(p_pos, 1.0 - p_pos)),
         f"{prefix}excludes_zero": bool((lo > 0) or (hi < 0)),
     }
@@ -42,10 +35,8 @@ def group_mean_contrasts(
     """Contrasts in group means, per parameter.
 
     mu_group      : (n_draws, n_groups, D) posterior draws
-    sigma_between : (n_draws, n_groups, D), optional. When given, also reports the contrast
-                    standardised by the reference group's between-unit SD — a hierarchical
-                    analogue of Cohen's d, and the only form comparable across species whose
-                    priors differ (see `spec.raw_comparable`).
+    sigma_between : (n_draws, n_groups, D), optional; adds `std_*` columns (contrast divided
+                    by the reference group's between-unit SD)
     """
     if reference not in group_labels:
         raise ValueError(f"reference {reference!r} not among {group_labels}")
@@ -77,14 +68,7 @@ def variability_contrasts(
 ) -> pd.DataFrame:
     """Contrasts in variability: log sigma[group] - log sigma[reference].
 
-    On the log scale so the contrast is a ratio and is symmetric. This is the "is the
-    affected group more variable, not just different on average" claim.
-
-    `level` names WHICH variance component: "between" is animal-to-animal (or
-    subject-to-subject for humans), "within" is session-to-session inside an animal. The
-    site used to be called `tau`, which collided with the model parameter `tau`
-    (non-decision time) — hence `sigma_between` / `sigma_within` and a `level` column, so a
-    row can never be ambiguous about which of the two it means.
+    `level` is "between" (animal/subject) or "within" (session within animal).
     """
     ref = group_labels.index(reference)
     rows = []
@@ -114,10 +98,8 @@ def per_stage_contrasts(
     """Group contrast at each stage: `Delta + beta_gxs[group, stage]`.
 
     mu_group : (n_draws, n_groups, D)
-    beta_gxs : (n_draws, n_groups, n_stages, D), with the reference group's rows identically
-               zero and each non-reference group's rows summing to zero over stages. Under
-               that coding the stage-averaged per-stage contrast is exactly `Delta`, so the
-               main effect and the per-stage effects are consistent by construction.
+    beta_gxs : (n_draws, n_groups, n_stages, D); reference rows zero, other rows sum to
+               zero over stages
     """
     ref = group_labels.index(reference)
     if not np.allclose(beta_gxs[:, ref, :, :], 0.0):
@@ -162,12 +144,9 @@ def animal_estimates(
     *,
     raw: np.ndarray | None = None,
 ) -> pd.DataFrame:
-    """Shrinkage-corrected per-animal estimates from the three-level fit.
+    """Per-animal estimates from the three-level fit.
 
-    `mu_animal` (n_draws, A, D) is sampled directly here — unlike the two-level case, where
-    the per-unit latent had to be reconstructed by its Gaussian conditional. `raw` (A, D) is
-    the unpooled per-animal mean of that animal's session `m_tilde`s, for the shrinkage
-    figure; the difference between the two is the whole point of the hierarchy.
+    mu_animal : (n_draws, A, D); raw : (A, D) unpooled per-animal mean of session m_tilde.
     """
     rows = []
     for a, name in enumerate(animal_labels):
@@ -188,12 +167,7 @@ def animal_estimates(
 def group_means_natural(
     mu_group: np.ndarray, group_labels: list[str], prior: UnconstrainedPrior
 ) -> pd.DataFrame:
-    """Group-level typical parameter values in natural units.
-
-    The transform is nonlinear, so this pushes the DRAWS through it and then summarises —
-    never the other way round. Because `sigmoid`/`exp` are monotone, the reported median is
-    exactly the median of the natural-space quantity; the mean would not be.
-    """
+    """Group-level parameter values in natural units (draws transformed, then summarised)."""
     rows = []
     n_draws, n_groups, D = mu_group.shape
     for gi, g in enumerate(group_labels):
@@ -219,23 +193,16 @@ def shrinkage_estimates(
     n_draws: int = 400,
     seed: int = 0,
 ) -> pd.DataFrame:
-    """Partial-pooled per-unit estimates.
-
-    The per-unit latent `z_j` was marginalised out of the model, so it is recovered here by
-    its exact Gaussian conditional given each posterior draw of the population parameters:
+    """Partial-pooled per-unit estimates, averaged over population-parameter draws.
 
         V = inv( inv(S_j) + inv(Sigma_b) )
         m = V @ ( inv(S_j) @ m_tilde_j + inv(Sigma_b) @ mu_group )
-
-    Averaging over draws gives a proper posterior for `z_j` (a mixture of Gaussians), so the
-    reported SD includes population uncertainty rather than conditioning on a point estimate.
     """
     rng = np.random.default_rng(seed)
     total = mu_group.shape[0]
     take = rng.choice(total, size=min(n_draws, total), replace=False)
     N, D = m_obs.shape
 
-    # Accumulate mean and second moment of z_j across draws (law of total variance).
     acc_m = np.zeros((N, D))
     acc_m2 = np.zeros((N, D))
     acc_v = np.zeros((N, D))
@@ -267,7 +234,6 @@ def shrinkage_estimates(
 
     k = len(take)
     mean_z = acc_m / k
-    # Total variance = mean of within-draw variances + variance of the draw-wise means.
     var_z = acc_v / k + (acc_m2 / k - mean_z ** 2)
 
     names = unit_names or [str(i) for i in range(N)]
@@ -288,15 +254,9 @@ def shrinkage_estimates(
 def alignment(
     delta_a: np.ndarray, delta_b: np.ndarray, prior: UnconstrainedPrior, *, seed: int = 0
 ) -> dict:
-    """Posterior over the alignment between two contrast vectors.
+    """Posterior cosine similarity and per-dimension sign agreement of two contrast vectors.
 
-    `delta_a`, `delta_b` are (n_draws_a, D) and (n_draws_b, D) posterior draws of a group
-    contrast — e.g. marmoset Shank3-WT and human PMS-TD. Because both are posteriors, the
-    cosine similarity gets a posterior too rather than a single number. Draws are paired by
-    independent resampling, which is correct since the two fits are independent.
-
-    Also reports per-dimension sign agreement. Only meaningful when the two species share an
-    unconstrained scale — guard with `spec.require_raw_comparable` before calling.
+    delta_a, delta_b : (n_draws_a, D), (n_draws_b, D); draws are paired by resampling.
     """
     rng = np.random.default_rng(seed)
     n = min(len(delta_a), len(delta_b))

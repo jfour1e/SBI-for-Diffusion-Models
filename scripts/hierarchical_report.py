@@ -1,20 +1,7 @@
 #!/usr/bin/env python
-"""Grant figures from a stage-2 fit.
+"""Forest plots of group-mean and variability contrasts from a stage-2 fit.
 
-Reads only the tidy contrast tables a fit writes, so the SAME script serves marmosets once
-Tasks 4-5 land — nothing here is human-specific beyond the default paths.
-
-Form: forest (interval) plots. The data's job is polarity plus magnitude with uncertainty
-relative to a null, which is exactly what a forest plot encodes and what a bar chart would
-misencode (bars imply a count from zero and hide the interval).
-
-Colour: reference-palette categorical slots 1 and 2, unmodified, in fixed order. Group
-identity is carried by colour AND marker shape AND vertical offset, so it never rests on
-colour alone. Whether an interval excludes the null is a SEPARATE dimension, encoded by
-marker fill (solid vs hollow) rather than by another hue.
-
-Usage
------
+Usage:
     python scripts/hierarchical_report.py
     FIT=hierarchical/human_robust COMPARE=hierarchical/human_normal \
         OUTDIR=hierarchical/figures python scripts/hierarchical_report.py
@@ -35,8 +22,7 @@ FIT = os.environ.get("FIT", "hierarchical/human_robust")
 COMPARE = os.environ.get("COMPARE", "hierarchical/human_normal")
 OUTDIR = os.environ.get("OUTDIR", "hierarchical/figures")
 DPI = int(os.environ.get("DPI", "300"))
-# Set to "" to omit. Default states the stage-2 SBC finding, because the group with the
-# largest effects is also the group whose intervals SBC found least well calibrated.
+# figure footnote; set CAVEAT="" to omit
 CAVEAT = os.environ.get(
     "CAVEAT",
     "Stage-2 SBC on this model (96 replicates): PASS — 2/42 population scalars reject at "
@@ -45,13 +31,12 @@ CAVEAT = os.environ.get(
     "(deliberately misspecified\n"
     "fit) rejects 26/42, so the test discriminates. The PMS rank non-uniformity seen earlier "
     "was specific to a\n"
-    "Normal population and is absent here. PMS still rests on 10 subjects — read its "
+    "Normal population and is absent here. PMS still rests on 7 subjects — read its "
     "magnitudes with that in mind.",
 )
 
-# --- reference palette, categorical slots in fixed order (light surface) ---------------
-SERIES = ["#2a78d6", "#eb6834"]          # slot 1 blue, slot 2 orange
-MARKERS = ["o", "^"]                      # secondary encoding of identity
+SERIES = ["#2a78d6", "#eb6834"]
+MARKERS = ["o", "^"]
 SURFACE = "#fcfcfb"
 INK = "#0b0b0b"
 INK_2 = "#52514e"
@@ -85,7 +70,6 @@ plt.rcParams.update({
 
 
 def _style(ax, *, xlabel):
-    """Recessive axes and grid; data is the only prominent ink."""
     ax.spines["top"].set_visible(False)
     ax.spines["right"].set_visible(False)
     ax.spines["left"].set_visible(False)
@@ -114,7 +98,7 @@ def _forest(ax, df, groups, *, value, lo, hi, null, log=False, annotate=True):
             ax.plot([r[value]], [y], marker=marker, ms=8,
                     mfc=color if sig else SURFACE, mec=color, mew=1.8,
                     zorder=4, alpha=1.0 if sig else 0.75, linestyle="none")
-            # Selective direct labels: only where the interval clears the null.
+            # label only intervals that exclude the null
             if annotate and sig:
                 txt = f"{r[value]:.2f}" if not log else f"{r['fold_change']:.2f}×"
                 ax.annotate(txt, (r[hi], y), xytext=(5, 0),
@@ -139,7 +123,6 @@ def main() -> None:
     ref = man["reference_group"]
     groups = [g for g in man["group_labels"] if g != ref]
 
-    # Variability panel plots the fold change, so its interval must be exponentiated too.
     vc = vc.copy()
     vc["fold_lo"] = np.exp(vc["lo95"])
     vc["fold_hi"] = np.exp(vc["hi95"])
@@ -171,8 +154,6 @@ def main() -> None:
         Line2D([], [], color=INK_MUTED, marker="o", ms=8, mfc=SURFACE,
                mec=INK_MUTED, mew=1.8, lw=0, label="does not"),
     ]
-    # Figure-level legend in a single row directly under the axes, so the caveat block below
-    # it cannot collide with it (the two were overlapping when both were axes-anchored).
     fig.legend(handles=handles, loc="upper left", bbox_to_anchor=(0.075, 0.02),
                frameon=False, ncol=4, columnspacing=1.8, handletextpad=0.5)
 
@@ -183,9 +164,6 @@ def main() -> None:
              f"bars are 95% credible intervals",
              fontsize=7.4, color=INK_MUTED, va="top")
 
-    # Calibration caveat belongs ON the figure, not only in the text: stage-2 SBC found the
-    # smallest group's intervals are the least well calibrated, and that group carries the
-    # largest effects here. A reader must not take its interval widths at face value.
     if CAVEAT:
         fig.text(0.005, -0.085, CAVEAT, fontsize=7.2, color=INK_MUTED, va="top",
                  linespacing=1.5)
@@ -195,7 +173,7 @@ def main() -> None:
                     dpi=DPI, bbox_inches="tight")
     plt.close(fig)
 
-    # ---- table view, so identity/values never depend on reading the chart ----
+    # ---- table ----
     tab = gmc[["group", "param", "median", "lo95", "hi95", "p_direction",
                "excludes_zero"]].copy()
     tab["quantity"] = "mean contrast"
@@ -208,7 +186,7 @@ def main() -> None:
     out = out.sort_values(["quantity", "group", "param"])
     out.to_csv(os.path.join(OUTDIR, "human_contrasts_table.csv"), index=False)
 
-    # ---- robustness figure: which conclusions depend on the population assumption ----
+    # ---- robustness figure: primary vs COMPARE population distribution ----
     if COMPARE and os.path.exists(os.path.join(COMPARE, "group_mean_contrasts.csv")):
         cg = pd.read_csv(os.path.join(COMPARE, "group_mean_contrasts.csv"))
         cman = json.load(open(os.path.join(COMPARE, "manifest.json")))
@@ -236,8 +214,6 @@ def main() -> None:
         ax2.set_title("Sensitivity to the population distribution", loc="left",
                       color=INK, fontweight="bold")
         _style(ax2, xlabel="posterior median contrast")
-        # Group identity needs its own legend entries here, with the marker shapes, so it is
-        # never carried by colour alone.
         h2 = [
             Line2D([], [], color=SERIES[i % len(SERIES)],
                    marker=MARKERS[i % len(MARKERS)], ms=7, lw=0, mew=1.6,

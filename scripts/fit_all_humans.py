@@ -1,17 +1,6 @@
 """Fit the trained human NPE model to every human subject in the dataset.
 
-Outputs (default OUTDIR=group_outputs_humans)
----------------------------------------------
-  manifest.json
-  all_subjects.csv           # tidy: one row per subject
-  group_pairwise_tests.csv   # pairwise t-test + MWU per (parameter, group-pair)
-  group_anova.csv            # 1-way ANOVA per parameter (3 groups)
-  group_violins.png          # violin plot per group per param  (line-plot analogue)
-  group_box_strip.png        # boxplot + strip per group per param
-  subjects/<name>/
-      posterior.npy
-      summary.txt
-      ppc.png                 # one PPC per subject (if PPC=1)
+Writes per-subject posteriors/PPCs and group tables and plots to OUTDIR.
 
 Usage
 -----
@@ -60,21 +49,11 @@ OUTDIR     = os.environ.get("OUTDIR",     "group_outputs_humans")
 MODEL_DIR  = os.path.expanduser(os.environ.get("MODEL_DIR", "models"))
 MODEL_NAME = os.environ.get("MODEL_NAME", "lapse_noleak_ar_human")
 _REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-# The authoritative, already-QC-filtered cohort file (`passes_our_acc_trial_QC` is True for
-# every human row it contains): 111 subjects, ASD 71 / TD 33 / PMS 7.
-#
-# The previous default pointed at `ALLspecies_trials_combined.csv`, a path that DOES NOT
-# EXIST in this repo. Every human run therefore used an unrecorded DATA_PATH override, and
-# the resulting manifest recorded no input path, so the provenance of the 206-subject fit
-# in `group_outputs_humans/` is unrecoverable. See the "Data provenance audit" section of
-# HIERARCHICAL_PLAN.md.
 DATA_PATH  = os.environ.get(
     "DATA_PATH", os.path.join(_REPO, "ALLspecies_trials_FINAL.csv.gz")
 )
 DO_PPC = int(os.environ.get("PPC", "1"))
-# Hard cohort gate. A run whose per-group subject counts differ from this stops with a
-# CohortMismatch rather than quietly fitting the wrong people. Set EXPECT_GROUPS="" to
-# disable, which is recorded in the manifest as checked=false.
+# expected per-group subject counts; EXPECT_GROUPS="" disables the check
 EXPECT_GROUPS_RAW = os.environ.get("EXPECT_GROUPS", "ASD=71,TD=33,PMS=7")
 
 
@@ -118,7 +97,7 @@ def simulate_from_posterior_human(posterior_samples: np.ndarray, n_ppc: int,
         simulate_batch_fn=sim_fn,
         device=dev,
         mu_sensory=float(cfg.MU_SENSORY),
-        p_success=float(cfg.P_SUCCESS),  # ignored when cascade sampler is set
+        p_success=float(cfg.P_SUCCESS),
         P=P,
         log_rt=bool(cfg.LOG_RT_MANUALLY),
         seed=int(np.random.randint(0, 2**31 - 1)),
@@ -154,7 +133,7 @@ def simulate_from_posterior_human(posterior_samples: np.ndarray, n_ppc: int,
         "p_right_per_draw": p_right_per_draw,
         "timeout_per_draw": timeout_per_draw,
     }
-    # human sim always uses the AR trial layout (cols 2,3 = prev_choice/outcome)
+    # cols 2,3 = prev_choice/outcome
     if AUTOREGRESSIVE:
         out["choice_signed"] = (2 * choice - 1).astype(np.float32)
         out["prev_choice"] = x_3d[..., 2].astype(np.float32)
@@ -187,8 +166,6 @@ def _extract_real(x_flat: torch.Tensor, P: int) -> dict:
 
 
 def plot_ppc(real: dict, sim: dict, label: str, outpath: str, n_ppc: int):
-    # Shared 6-panel PPC (RT dist, RT CDF, accuracy, side pref, psychometric,
-    # AR structure). ar=AUTOREGRESSIVE gates the win-stay/lose-shift panel.
     return plot_ppc_panels(real, sim, label=label, outpath=outpath,
                            t_max=float(T_MAX), ar=AUTOREGRESSIVE, n_ppc=n_ppc)
 
@@ -357,7 +334,6 @@ def plot_group_violins(df: pd.DataFrame, tests: pd.DataFrame, outpath: str):
             for pc, fc in zip(parts["bodies"], face_colors):
                 pc.set_facecolor(fc); pc.set_alpha(0.55); pc.set_edgecolor("black")
 
-            # Strip
             rng = np.random.default_rng(0)
             for pos, vals, fc in zip(positions, data_list, face_colors):
                 x_j = pos + (rng.random(len(vals)) - 0.5) * 0.18
@@ -368,7 +344,7 @@ def plot_group_violins(df: pd.DataFrame, tests: pd.DataFrame, outpath: str):
         ax.set_xticklabels(GROUP_ORDER, fontsize=9)
         ax.set_title(name)
 
-        # Annotate PMS-vs-TD test on each panel (the key comparison)
+        # annotate PMS-vs-TD test
         row = tests[(tests["param"] == name)
                     & (((tests["group_a"] == "TD") & (tests["group_b"] == "PMS"))
                        | ((tests["group_a"] == "PMS") & (tests["group_b"] == "TD")))]
@@ -435,7 +411,6 @@ def main() -> None:
     dev = torch.device(device)
     os.makedirs(OUTDIR, exist_ok=True)
 
-    # --- provenance: identify the exact bytes we are about to read -------------------
     prov = file_provenance(DATA_PATH, role="trials_csv")
     print("Input file provenance:")
     for k in ("path_resolved", "size_bytes", "mtime_iso", "sha256"):
@@ -447,10 +422,7 @@ def main() -> None:
                         low_memory=False)
     df_all = df_all[df_all["specie"] == "Human"]
 
-    # The FINAL file is already QC-filtered (`passes_our_acc_trial_QC` True on every row it
-    # keeps). If the column is present, require that — a file that still contains failing
-    # rows is the wrong file, and silently keeping them is how the 206-subject cohort
-    # happened.
+    # if present, require passes_our_acc_trial_QC on every row
     qc_note = "column absent"
     if "passes_our_acc_trial_QC" in df_all.columns:
         n_fail = int((~df_all["passes_our_acc_trial_QC"].astype(bool)).sum())
@@ -534,8 +506,7 @@ def main() -> None:
     plot_group_boxstrip(df, tests, os.path.join(OUTDIR, "group_box_strip.png"))
     print(f"Saved: {OUTDIR}/group_box_strip.png  (+ .svg)")
 
-    # The cohort that was actually FITTED can differ from the roster if a subject fails
-    # the loader's min_trials floor, so it is checked separately and just as hard.
+    # fitted cohort can differ from the roster (loader min_trials)
     fit_counts = cohort_counts(df["group"])
     fit_check = assert_cohort(fit_counts, expected, what="fitted human cohort")
     print(f"\nFitted cohort: {fit_counts} (total {len(df)}) — check "
@@ -550,12 +521,10 @@ def main() -> None:
             "script": "scripts/fit_all_humans.py",
             "model_name": MODEL_NAME,
             "model_file": MODEL_FILE,
-            # --- provenance -----------------------------------------------------------
             "inputs": [prov, file_provenance(model_path_full, role="npe_checkpoint")],
             "data_path": prov["path_resolved"],
             "data_sha256": prov["sha256"],
             "qc_column": qc_note,
-            # --- cohort ---------------------------------------------------------------
             "roster_cohort": roster_check,
             "fitted_cohort": fit_check,
             "n_subjects_roster": int(len(roster)),
@@ -564,7 +533,6 @@ def main() -> None:
             "trials_min": int(df["n_trials"].min()),
             "trials_median": float(df["n_trials"].median()),
             "trials_max": int(df["n_trials"].max()),
-            # --- settings -------------------------------------------------------------
             "loader": {
                 "test_only": True, "drop_omissions": True,
                 "min_trials": 30,

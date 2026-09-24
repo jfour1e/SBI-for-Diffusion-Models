@@ -1,14 +1,7 @@
 """Unconstrained-space transforms and prior extraction for the hierarchical model.
 
-Every prior in `priors.py` is Normal in unconstrained space, pushed through Sigmoid
-(bounded params), Exp (positive params), or nothing (the AR weights). The two-stage
-hierarchical model of HIERARCHICAL_PLAN.md relies on that: with `z = T^-1(theta)` the NPE
-training prior is exactly `N(mu0, Sigma0)` with Sigma0 diagonal and known, so the
-per-unit likelihood `q(z) / pi(z)` is analytic.
-
-The prior's (loc, scale) and per-dimension transform are ALWAYS read from the model spec
-here, never hardcoded — mouse priors are retuned relative to marmoset/human, and anything
-that assumes the marmoset numbers would silently corrupt mouse fits.
+Priors in `priors.py` are Normal in unconstrained space pushed through sigmoid, exp or
+identity; this module reads their (loc, scale) and transform kind from the model registry.
 """
 from __future__ import annotations
 
@@ -26,23 +19,14 @@ _KIND_OF_DIST = {
 }
 KINDS = ("sigmoid", "exp", "identity")
 
-# Clipping applied when inverting a transform, so a posterior sample sitting exactly on a
-# bound does not produce +/-inf. These are deliberately extreme: Task 1 measured zero
-# samples anywhere near them for any real fit, so they are a safety net rather than a
-# routine operation. If a run ever trips them in bulk, that is a red flag about the
-# posterior, not something to widen away.
+# Clipping applied when inverting a transform, so values on a bound do not give +/-inf.
 SIGMOID_EPS = 1e-9
 EXP_FLOOR = 1e-12
 
 
 @dataclass(frozen=True)
 class UnconstrainedPrior:
-    """The NPE training prior expressed in unconstrained space.
-
-    Stores plain tuples rather than arrays so instances compare by value — which is what
-    `same_scale_as` relies on to decide whether two species are comparable on the raw
-    unconstrained scale.
-    """
+    """The NPE training prior expressed in unconstrained space (diagonal Gaussian)."""
 
     model_name: str
     param_names: tuple[str, ...]
@@ -89,14 +73,7 @@ class UnconstrainedPrior:
         return self.param_names.index(name)
 
     def subset(self, keep: "tuple[str, ...] | list[str]") -> "UnconstrainedPrior":
-        """A prior over a subset of the dimensions, in `keep` order.
-
-        Exists for the 6-dimensional sensitivity fit that drops `p_lapse`: the NPE prior is
-        DIAGONAL, so its marginal over any subset of dimensions is exactly the same family
-        with those entries removed. Nothing is approximated here. The corresponding
-        posterior summary is the matching sub-block of `(m, S)`, i.e. the Gaussian marginal
-        — which is why the drop has to happen before the prior division, not after.
-        """
+        """The marginal prior over a subset of the dimensions, in `keep` order."""
         keep = tuple(keep)
         missing = [k for k in keep if k not in self.param_names]
         if missing:
@@ -117,11 +94,7 @@ class UnconstrainedPrior:
         return np.array([self.param_names.index(k) for k in keep], dtype=int)
 
     def same_scale_as(self, other: "UnconstrainedPrior") -> bool:
-        """Whether two priors put parameters on the same unconstrained scale.
-
-        Ignores `model_name`. Raw cross-species contrasts are only meaningful when this is
-        True — marmoset and human share `build_prior_theta_lapse_noleak_ar`, mice do not.
-        """
+        """Whether two priors have the same names, kinds, loc and scale (ignores model_name)."""
         return (
             self.param_names == other.param_names
             and self.kinds == other.kinds
@@ -137,11 +110,7 @@ class UnconstrainedPrior:
 
 
 def unconstrained_prior(model_name: str) -> UnconstrainedPrior:
-    """Extract the unconstrained-space prior for `model_name` from the model registry.
-
-    Raises if any prior component is not Normal-in-unconstrained-space, since the whole
-    two-stage approach depends on that and silently proceeding would be worse than failing.
-    """
+    """Extract the unconstrained-space prior for `model_name` from the model registry."""
     _sim_fn, prior, param_names, _tag, _ar = select_model(model_name)
     dists = getattr(prior, "dists", None)
     if dists is None:

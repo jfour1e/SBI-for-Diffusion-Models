@@ -1,13 +1,7 @@
 #!/usr/bin/env python
-"""Grant figure: marmoset Shank3-WT contrasts on the three hardest conditions.
+"""Forest plot of marmoset Shank3-WT contrasts on the three hardest conditions.
 
-Deliberately spare. Form is a grouped forest: parameters on y, contrast on x, one marker per
-condition. With only three conditions a trend-over-x panel would be misleading (three points
-do not show a trend), so the conditions become grouped marks instead.
-
-Conditions are ORDERED, so they get a sequential single-hue ramp (light = easier, dark =
-harder) rather than categorical hues. Fill encodes whether the 95% CrI excludes zero, so
-credibility never rests on colour.
+Filled markers: 95% CrI excludes zero.
 
     python scripts/marmoset_grant_figure.py
 """
@@ -26,14 +20,12 @@ FIT = os.environ.get("FIT", "hierarchical/marmoset")
 OUTDIR = os.environ.get("OUTDIR", "hierarchical/figures_marmoset")
 DPI = int(os.environ.get("DPI", "300"))
 
-# Three hardest conditions, easiest -> hardest, with display names.
+# easiest -> hardest, with display names
 STAGES = [("70-30", "70/30"), ("60-40", "60/40"), ("randomProb", "Random")]
-# Sequential blue ramp: light -> dark with increasing difficulty.
 RAMP = ["#9dc3ea", "#4a8fd4", "#14477e"]
 
 SURFACE, INK, INK_2, INK_MUTED, GRID = "#fcfcfb", "#0b0b0b", "#52514e", "#8a8983", "#e3e2dd"
 
-# Ordered by effect strength, so the eye lands on the result first.
 PARAMS = [
     ("w_err", "Post-error bias"),
     ("v", "Drift rate"),

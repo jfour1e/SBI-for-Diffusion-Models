@@ -1,12 +1,8 @@
 """Two-stage hierarchical model over amortized NPE posteriors.
 
-Stage 1 (`stage1`) summarises each unit's NPE posterior in unconstrained space and divides
-out the NPE training prior. Stage 2 (not yet implemented) fits the multilevel model to
-those summaries. `spec` describes each species' hierarchy; `transforms` handles the
-unconstrained-space bijections and prior extraction.
-
-See HIERARCHICAL_PLAN.md for the derivation, the measured feasibility results, and the
-task breakdown.
+`stage1` summarises per-unit NPE posteriors in unconstrained space and divides out the
+training prior; `model` is the stage-2 population model; `spec` defines each species'
+hierarchy; `transforms` handles the unconstrained-space bijections.
 """
 from .contrasts import (
     alignment,
@@ -42,6 +38,7 @@ from .spec import (
     raw_comparable,
     require_raw_comparable,
     spec_for,
+    stage1_model_name,
 )
 from .stage1 import (
     DIVIDE_MODES,
@@ -66,7 +63,7 @@ from .transforms import (
 
 __all__ = [
     "HierarchySpec", "MARMOSET_SPEC", "HUMAN_SPEC", "MOUSE_SPEC", "SPEC_NAMES",
-    "spec_for", "raw_comparable", "require_raw_comparable",
+    "spec_for", "stage1_model_name", "raw_comparable", "require_raw_comparable",
     "UnconstrainedPrior", "unconstrained_prior", "to_unconstrained", "to_constrained",
     "prior_logpdf",
     "UnitStats", "unit_stats", "gaussian_summary", "divide_prior",

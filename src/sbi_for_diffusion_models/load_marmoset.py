@@ -8,8 +8,7 @@ from torch import Tensor
 
 from .run_config import PULSE_INTERVAL, T_MAX
 
-# Maximum number of pulse bins consistent with current config
-P_MAX = int(float(T_MAX) / float(PULSE_INTERVAL))  # 40
+P_MAX = int(float(T_MAX) / float(PULSE_INTERVAL))
 
 def _flash_string_to_pulses(
     flashes_left: str,
@@ -18,13 +17,13 @@ def _flash_string_to_pulses(
     pulse_interval: float = float(PULSE_INTERVAL),
     p_max: int = P_MAX,
 ) -> np.ndarray:
+    """Convert one trial's left/right flash strings to a ±1/0 pulse vector of length p_max.
+
+    Only bins before the response (floor(rt / pulse_interval)) are filled.
     """
-    Convert a pair of binary flash strings for one trial to a ±1/0 pulse vector.
-    """
-    n_shown = len(flashes_left)  # string length = number of presented pulses
+    n_shown = len(flashes_left)
     n_shown = min(n_shown, p_max)
 
-    # Number of bins the animal could have experienced before responding
     n_perceived = min(math.floor(rt / pulse_interval), n_shown)
 
     pulses = np.zeros(p_max, dtype=np.float32)
@@ -38,11 +37,10 @@ def _flash_string_to_pulses(
         elif right_flash:
             side = "right"
         else:
-            continue  # no flash in this bin (treat as 0 / neutral)
+            continue
 
         pulses[k] = 1.0 if side == "right" else -1.0
 
-    # bins n_perceived..p_max-1 stay 0 (unperceived / not presented)
     return pulses
 
 
@@ -59,19 +57,11 @@ def load_marmoset_sessions(
     autoregressive: bool = False,
     allowed_sessions: set[str] | None = None,
 ) -> tuple[list[Tensor], list[dict]]:
-    """
-    Load and preprocess marmoset behavioral data into NPE-ready session tensors.
+    """Load one (animal, stage) of marmoset data as flat per-session tensors (1, T * trial_dim).
 
-    `allowed_sessions`, if given, is a whitelist of `session_datetime` keys; every
-    other session for this (animal, stage) is dropped before any other gate. Used
-    for engaged-sessions-only refits.
-
-    If `autoregressive=True`, per-trial features become
-        [log_rt, choice, prev_choice_signed, prev_outcome_signed, pulse_1..P]
-    where prev_*_signed ∈ {-1, 0, +1} (0 = first trial in session). Trial order
-    within each session is preserved (sorted by trial_datetime if present, else
-    by row order in the CSV; if subsampling, the sample is sorted before AR
-    threading).
+    Per-trial features: [log_rt, choice, pulse_1..P], or with `autoregressive=True`
+    [log_rt, choice, prev_choice_signed, prev_outcome_signed, pulse_1..P].
+    `allowed_sessions` optionally restricts to a set of `session_datetime` keys.
     """
     rng = np.random.default_rng(seed)
 
@@ -104,7 +94,6 @@ def load_marmoset_sessions(
         if len(grp) < min_trials:
             continue
 
-        # Subsample if a cap was requested
         if num_trials_per_session is not None and len(grp) > num_trials_per_session:
             idx = rng.choice(len(grp), size=num_trials_per_session, replace=False)
             idx.sort()

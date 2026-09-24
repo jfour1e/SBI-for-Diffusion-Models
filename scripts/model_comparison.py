@@ -1,21 +1,6 @@
-"""Compare and select among trained mouse NPE models per animal × stage.
-
-For each (animal, stage) cell and each model, this script:
-  * fits the model's posterior to the combined-session data,
-  * runs a posterior-predictive check and summarises it to a scalar discrepancy,
-  * estimates the expected log predictive density. Default is honest K-fold
-    held-out cross-validation (ELPD_METHOD=cv): the amortized posterior is
-    re-conditioned on the train fold and the held-out fold is scored by its
-    posterior-predictive density — no importance sampling, no Pareto-k, no
-    log-lik flooring. ELPD_METHOD=psis falls back to the legacy synthetic-
-    likelihood PSIS-LOO (kept for comparison; its Pareto-k is masked by the
-    floor — see sbi_for_diffusion_models.model_comparison).
-
-It then selects, per cell, the model with the highest elpd_loo and reports the
-elpd difference (with SE) to the runner-up, and aggregates wins by genotype.
-
-Default models compared: lapse_noleak_ar_mouse vs lapse_noleak_mouse — i.e.
-"does the autoregressive (history) term improve predictive fit?".
+"""Compare trained NPE models per (animal, stage) cell: PPC discrepancy and ELPD
+(K-fold CV, or synthetic-likelihood PSIS-LOO with ELPD_METHOD=psis), with a
+per-cell winner by elpd_loo.
 
 Usage
 -----
@@ -81,9 +66,7 @@ cfg = RUN_CONFIG_PARAMS
 _ALLSPECIES_CSV = "/projectnb/depaqlab/rsenne/sbi-python/SBI-for-Diffusion-Models/ALLspecies_trials_combined.csv"
 _MARMOSET_CSV = "/projectnb/ssmsvi/rsenne/data_marmoset/marmoset_data.csv.gz"
 
-# Species adapter: which loader, stage column, p_success map, and sensible
-# defaults. ELPD itself is species-agnostic (it re-uses observed pulses and, for
-# AR, observed history); only the data source and PPC p_success differ.
+# Per-species loader, stage column, p_success map and defaults.
 _SPECIES_ADAPTERS = {
     "mouse": dict(
         load_fn=load_mouse_sessions, stage_p=STAGE_CAT_P_SUCCESS,
@@ -99,9 +82,7 @@ _SPECIES_ADAPTERS = {
         default_stages="100-0,90-10,80-20,70-30,60-40",
         default_models="lapse_noleak_ar,lapse_noleak,lapse",
         default_data=_MARMOSET_CSV, default_outdir="model_comparison_marmoset"),
-    # Humans do a single "test" session per subject (no p_success stages); the
-    # cascade p_R only matters for PPC simulation, not ELPD (which re-uses the
-    # observed pulses). Compares the AR vs non-AR human models.
+    # humans: a single "test" stage per subject
     "human": dict(
         load_fn=load_human_sessions_compare,
         stage_p={"test": 0.7},
@@ -132,8 +113,8 @@ DO_PPC     = int(os.environ.get("DO_PPC", "1"))
 ELPD_DRAWS = int(os.environ.get("ELPD_DRAWS", "100"))
 ELPD_REPS  = int(os.environ.get("ELPD_REPLICATES", "300"))
 ELPD_MAXT  = int(os.environ.get("ELPD_MAX_TRIALS", "1000"))
-ELPD_METHOD = os.environ.get("ELPD_METHOD", "cv").strip().lower()        # "cv" (held-out) or "psis"
-ELPD_FOLDS  = int(os.environ.get("ELPD_FOLDS", "5"))                     # K for cv
+ELPD_METHOD = os.environ.get("ELPD_METHOD", "cv").strip().lower()
+ELPD_FOLDS  = int(os.environ.get("ELPD_FOLDS", "5"))
 ELPD_RT_DENSITY = os.environ.get("ELPD_RT_DENSITY", "lognormal").strip().lower()
 N_PPC      = int(os.environ.get("N_PPC", "200"))
 N_POST     = int(os.environ.get("N_POST", "2000"))
@@ -238,12 +219,11 @@ def analyse_cell(animal, group, stage, models, device, rng) -> list[dict]:
                 row["ppc_discrepancy_z"] = d.discrepancy_z
                 row["ppc_bayes_p"] = d.bayes_p_extreme
 
-                # (1) RT distribution divergence: real vs pooled PPC
+                # RT distribution distance: real vs pooled PPC
                 rtd = rt_distribution_distance(rt[hit], sim["rt"].reshape(-1)[sim["hit"].reshape(-1)])
                 row["rt_wasserstein_log"] = rtd["wasserstein_log"]
                 row["rt_ks"] = rtd["ks"]
-                # (2) psychometric slope mismatch is captured via the per-bin acc in
-                #     ppc; (3) autoregressive structure: real vs PPC win-stay/lose-shift
+                # win-stay/lose-shift: real vs PPC
                 ar_real = ar_choice_stats(
                     obs.choice.cpu().numpy() * 2 - 1,
                     obs.prev_choice.cpu().numpy(), obs.prev_outcome.cpu().numpy(),
@@ -263,15 +243,13 @@ def analyse_cell(animal, group, stage, models, device, rng) -> list[dict]:
         if DO_ELPD:
             try:
                 obs = extract_observed(x_combined, P, autoregressive=model.ar, device=device)
-                # subsample trials for tractability
+                # subsample trials
                 if obs.n_trials > ELPD_MAXT:
                     sel = torch.from_numpy(rng.choice(obs.n_trials, size=ELPD_MAXT, replace=False)).to(device)
                     obs = type(obs)(obs.log_rt[sel], obs.choice[sel], obs.pulses[sel],
                                     obs.prev_choice[sel], obs.prev_outcome[sel], obs.correct_side[sel])
                 g = torch.Generator(device=device); g.manual_seed(SEED + 1)
                 if ELPD_METHOD == "cv":
-                    # Honest held-out CV: re-condition the amortized posterior on the
-                    # train fold each split — no importance sampling, no Pareto-k.
                     res = crossval_elpd(
                         model.embedding, model.posterior, model.sim_fn, obs,
                         autoregressive=model.ar, mu_sensory=float(cfg.MU_SENSORY),
@@ -285,7 +263,6 @@ def analyse_cell(animal, group, stage, models, device, rng) -> list[dict]:
                                                  mu_sensory=float(cfg.MU_SENSORY), n_replicates=ELPD_REPS,
                                                  device=device, generator=g)
                     res = elpd_psis_loo(ll)
-                # normalise by n_obs so cells with different trial counts are comparable
                 row.update(elpd_loo=res["elpd_loo"], elpd_se=res["se"], p_loo=res["p_loo"],
                            pareto_k_max=res["pareto_k_max"], frac_k_gt_0_7=res["frac_k_gt_0_7"],
                            n_obs_elpd=res["n_obs"], elpd_per_trial=res["elpd_loo"] / max(1, res["n_obs"]),
@@ -295,7 +272,7 @@ def analyse_cell(animal, group, stage, models, device, rng) -> list[dict]:
                 row.update(elpd_loo=np.nan, elpd_se=np.nan, elpd_per_trial=np.nan)
         rows.append(row)
 
-    # selection within this cell (by elpd_loo; models share the same trials)
+    # per-cell selection by elpd_loo
     if DO_ELPD and len(rows) >= 2 and all("elpd_loo" in r for r in rows):
         valid = [r for r in rows if np.isfinite(r.get("elpd_loo", np.nan))]
         if len(valid) >= 2:
@@ -310,7 +287,7 @@ def analyse_cell(animal, group, stage, models, device, rng) -> list[dict]:
                 r["winner_model"] = best["model"]
                 r["winner_elpd_diff"] = diff
                 r["winner_elpd_diff_se"] = diff_se
-                r["winner_decisive"] = bool(diff > 2 * diff_se)  # ~2 SE rule of thumb
+                r["winner_decisive"] = bool(diff > 2 * diff_se)
     return rows
 
 

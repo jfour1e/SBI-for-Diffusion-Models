@@ -1,22 +1,9 @@
 #!/usr/bin/env python
-"""Validation step 1 of HIERARCHICAL_PLAN.md: stage-2-only simulation-based calibration.
+"""Stage-2-only simulation-based calibration (SBC) of the hierarchical model.
 
-Draws population parameters and synthetic observations from the model's OWN prior
-predictive, using the real `S_tilde` and the real design (group / animal / stage /
-covariate assignments) so the information geometry matches the actual data. Refits each
-replicate and checks that the rank of each true value within its posterior is uniform.
-Non-uniform ranks mean the stage-2 sampler or the identifiability constraints are wrong,
-independently of anything to do with NPE.
-
-Because "the ranks looked uniform" is only meaningful if the test could have failed, this
-also runs a POWER CHECK: replicates simulated under one hyperprior and fitted under a
-deliberately wrong one. Those ranks must come out non-uniform. A run where both the main
-check and the power check pass is informative; one where both "pass" means the test is blind.
-
-Handles BOTH species. Humans use `two_level_model`; marmosets use `three_level_model`, whose
-tracked scalars additionally include `sigma_within`, `beta_stage`, `beta_gxs` (non-reference
-groups only — the reference group's are identically zero by construction, so they have no
-meaningful rank) and `beta_cov`.
+Simulates from the model's prior predictive on the real design, refits each replicate and
+ranks the true population scalars. Also runs a power check: simulate under one hyperprior,
+fit under a misspecified one. Humans use `two_level_model`, marmosets `three_level_model`.
 
 Usage
 -----
@@ -35,6 +22,9 @@ import numpy as np
 import pandas as pd
 from scipy import stats
 
+from sbi_for_diffusion_models.sbc_stats import plot_ranks as _plot_ranks
+from sbi_for_diffusion_models.sbc_stats import report, uniformity
+
 SPECIES = os.environ.get("SPECIES", "human")
 _DEFAULT_SOURCE = {"human": "group_outputs_humans", "marmoset": "group_outputs_sessions"}
 SOURCE_DIR = os.environ.get("SOURCE_DIR", _DEFAULT_SOURCE.get(SPECIES, ""))
@@ -44,8 +34,7 @@ N_POWER = int(os.environ.get("N_POWER", "48"))
 SKIP_POWER = os.environ.get("SKIP_POWER", "0") in ("1", "true", "True")
 NUM_WARMUP = int(os.environ.get("NUM_WARMUP", "400"))
 NUM_SAMPLES = int(os.environ.get("NUM_SAMPLES", "1000"))
-# Posterior draws are thinned to this many before ranking, so autocorrelation does not
-# distort the rank distribution.
+# posterior draws are thinned to this many before ranking
 N_RANK_DRAWS = int(os.environ.get("N_RANK_DRAWS", "99"))
 N_BINS = int(os.environ.get("N_BINS", "8"))
 SEED = int(os.environ.get("SEED", "0"))
@@ -53,16 +42,8 @@ CORR = os.environ.get("CORR", "lkj")
 POP_DIST = os.environ.get("POP_DIST", "normal")
 ANIMAL_DIST = os.environ.get("ANIMAL_DIST", "normal")
 TARGET_ACCEPT = float(os.environ.get("TARGET_ACCEPT", "0.8"))
-# SBC fits one chain per replicate; parallelism across replicates is obtained by
-# running several SBC processes with disjoint SEED ranges and merging.
 NUM_CHAINS = int(os.environ.get("NUM_CHAINS", "1"))
-# --- CPU parallelism -------------------------------------------------------------------
-# `nproc` reports 1 here only because OMP_NUM_THREADS=1; the real allocation is NSLOTS (SGE)
-# and CPU affinity is wider. JAX exposes one host device by default, so num_chains>1 with
-# chain_method="sequential" serialises the chains onto a single core AND recompiles per
-# chain. Forcing one host device per chain and using chain_method="parallel" measured 47.1s
-# -> 2.1s on the human two-level model (4 chains x 400 iters). Must be set BEFORE jax is
-# imported, hence at module scope.
+# XLA_FLAGS must be set before jax is imported
 CHAIN_METHOD = os.environ.get("CHAIN_METHOD", "parallel")
 _slots = int(os.environ.get("NSLOTS", os.environ.get("SLURM_CPUS_PER_TASK", "4")))
 HOST_DEVICES = int(os.environ.get("HOST_DEVICES", max(1, min(_slots, NUM_CHAINS))))
@@ -72,13 +53,10 @@ if CHAIN_METHOD == "parallel" and HOST_DEVICES > 1:
         os.environ["XLA_FLAGS"] = (
             f"{_xla} --xla_force_host_platform_device_count={HOST_DEVICES}").strip()
 
-# The power check fits with a between-unit scale prior this many times too small.
+# power check fits with the between-unit scale prior scaled by this fraction
 POWER_SIGMA_FRAC = float(os.environ.get(
     "POWER_SIGMA_FRAC", os.environ.get("POWER_TAU_FRAC", "0.05")))
-# Reduced SBC design for the three-level model: keep this many animals per group (0 = all)
-# and at most this many sessions per animal (0 = all). SBC cost scales with the design, and
-# stage-2 SBC is a test of the SAMPLER and the IDENTIFIABILITY CONSTRAINTS — both of which a
-# reduced design exercises. Whatever is used is recorded in the verdict JSON, never implicit.
+# optional reduced three-level design: animals per group / sessions per animal (0 = all)
 SBC_ANIMALS_PER_GROUP = int(os.environ.get("SBC_ANIMALS_PER_GROUP", "0"))
 SBC_MAX_SESSIONS_PER_ANIMAL = int(os.environ.get("SBC_MAX_SESSIONS_PER_ANIMAL", "0"))
 
@@ -87,13 +65,10 @@ SBC_MAX_SESSIONS_PER_ANIMAL = int(os.environ.get("SBC_MAX_SESSIONS_PER_ANIMAL", 
 
 
 class Tracker:
-    """Which population scalars get a rank, and how to flatten them consistently.
+    """Population scalars to rank, flattened consistently.
 
-    A site is tracked as `(name, [labels_per_leading_axis...], take_or_None)`. `take`
-    selects a subset along the FIRST axis; it exists for `beta_gxs`, whose reference-group
-    rows are identically zero by construction. Those carry no information, their rank is
-    degenerate, and including them would fabricate a pile of "rejections" that say nothing
-    about calibration.
+    Each site is `(name, [labels_per_leading_axis...], take_or_None)`; `take` selects a
+    subset along the first axis (used to drop the reference group from `beta_gxs`).
     """
 
     def __init__(self, sites):
@@ -155,68 +130,9 @@ def build_tracker(spec, design_or_labels, prior):
 # ------------------------------------------------------------------------- statistics
 
 
-def uniformity(ranks: np.ndarray, n_rank_draws: int, n_bins: int) -> dict:
-    """Chi-square GOF of ranks against discrete uniform on {0..n_rank_draws}."""
-    edges = np.linspace(-0.5, n_rank_draws + 0.5, n_bins + 1)
-    obs, _ = np.histogram(ranks, bins=edges)
-    exp = np.full(n_bins, len(ranks) / n_bins)
-    chi2 = float(((obs - exp) ** 2 / exp).sum())
-    p = float(stats.chi2.sf(chi2, df=n_bins - 1))
-    # Also a KS test against the continuous uniform, which is more sensitive to drift.
-    ks = stats.kstest((ranks + 0.5) / (n_rank_draws + 1), "uniform")
-    return dict(chi2=chi2, chi2_p=p, ks_stat=float(ks.statistic),
-                ks_p=float(ks.pvalue), mean_rank=float(ranks.mean()),
-                expected_mean_rank=n_rank_draws / 2.0)
-
-
-def report(df: pd.DataFrame, label: str, alpha: float = 0.05) -> dict:
-    n = len(df)
-    n_bad_chi2 = int((df.chi2_p < alpha).sum())
-    n_bad_ks = int((df.ks_p < alpha).sum())
-    # With n independent tests at alpha, expect alpha*n false positives by chance.
-    expected = alpha * n
-    print(f"\n  [{label}] {n} scalars, alpha={alpha}")
-    print(f"    chi-square rejections: {n_bad_chi2}/{n} (chance expectation {expected:.1f})")
-    print(f"    KS rejections:         {n_bad_ks}/{n} (chance expectation {expected:.1f})")
-    print(f"    min chi2 p={df.chi2_p.min():.4g}   min KS p={df.ks_p.min():.4g}")
-    worst = df.nsmallest(6, "chi2_p")[["scalar", "chi2_p", "ks_p", "mean_rank"]]
-    print(f"    least uniform scalars:\n{worst.to_string(index=False)}")
-    by_site = df.assign(rej=df.chi2_p < alpha).groupby("site").rej.agg(["sum", "count"])
-    print(f"    rejections by site:\n{by_site.to_string()}")
-    return dict(n_scalars=n, n_reject_chi2=n_bad_chi2, n_reject_ks=n_bad_ks,
-                expected_by_chance=expected,
-                min_chi2_p=float(df.chi2_p.min()), min_ks_p=float(df.ks_p.min()),
-                by_site={str(k): int(v) for k, v in by_site["sum"].items()})
-
-
 def plot_ranks(ranks, names, outpath, title):
-    import matplotlib
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-
-    sites: dict[str, list[int]] = {}
-    for j, nm in enumerate(names):
-        sites.setdefault(nm.split("[")[0], []).append(j)
-
-    n = len(sites)
-    fig, axes = plt.subplots(1, n, figsize=(3.3 * n, 3.3), squeeze=False)
-    for ax, (site, idx) in zip(axes[0], sites.items()):
-        pooled = ranks[:, idx].reshape(-1)
-        ax.hist(pooled, bins=N_BINS, range=(-0.5, N_RANK_DRAWS + 0.5),
-                color="steelblue", alpha=0.75)
-        exp = len(pooled) / N_BINS
-        ax.axhline(exp, color="black", ls="--", lw=1, label="uniform")
-        # Binomial 95% band for the count in each bin.
-        sd = np.sqrt(len(pooled) * (1 / N_BINS) * (1 - 1 / N_BINS))
-        ax.axhspan(exp - 1.96 * sd, exp + 1.96 * sd, color="grey", alpha=0.22,
-                   label="95% band")
-        ax.set_title(f"{site}  ({len(idx)} scalars)", fontsize=10)
-        ax.set_xlabel("rank of truth")
-        ax.legend(fontsize=6.5)
-    fig.suptitle(title, fontsize=11)
-    fig.tight_layout()
-    fig.savefig(outpath, dpi=140, bbox_inches="tight")
-    plt.close(fig)
+    _plot_ranks(ranks, names, outpath, title,
+                n_rank_draws=N_RANK_DRAWS, n_bins=N_BINS)
 
 
 # ------------------------------------------------------------------------- the SBC loop
@@ -228,7 +144,7 @@ def run_sbc(label, n_rep, model, args_no_obs, fit_kwargs, sim_kwargs, tracker, b
 
     names = tracker.names
 
-    # Simulate from the model's own prior predictive: no separate simulator to disagree with.
+    # simulate from the model's prior predictive
     pred = Predictive(model, num_samples=n_rep)
     truth = pred(jax.random.PRNGKey(base_seed), None, *args_no_obs, **sim_kwargs)
     obs_all = np.asarray(truth["obs"])          # (n_rep, N, D)
@@ -263,11 +179,7 @@ def run_sbc(label, n_rep, model, args_no_obs, fit_kwargs, sim_kwargs, tracker, b
 
 
 def subsample_units(units, rng):
-    """Reduce the three-level design for SBC, keeping its structure intact.
-
-    Preserves the group structure and every stage; what it changes is scale. A no-op unless
-    the SBC_* environment variables are set.
-    """
+    """Subsample animals/sessions per the SBC_* env vars (no-op if unset)."""
     if SBC_ANIMALS_PER_GROUP <= 0 and SBC_MAX_SESSIONS_PER_ANIMAL <= 0:
         return units
     by_group: dict[str, set[str]] = {}
@@ -294,7 +206,7 @@ def subsample_units(units, rng):
 def main() -> None:
     import sbi_for_diffusion_models.hierarchical as H
 
-    spec = H.spec_for(SPECIES)
+    spec = H.spec_for(SPECIES, SOURCE_DIR)
     os.makedirs(OUTDIR, exist_ok=True)
     prior = spec.prior()
     rng = np.random.default_rng(SEED)
@@ -348,7 +260,7 @@ def main() -> None:
     plot_ranks(ranks_main, names, os.path.join(OUTDIR, "sbc_ranks_main.png"),
                f"Stage-2 SBC, {spec.name}: {N_SBC} replicates (should be flat)")
 
-    # A pass is only meaningful if the test has power, so break the model on purpose.
+    # power check: fit a misspecified model
     summ_power = None
     if not SKIP_POWER:
         print(f"\n  power check: simulate with sigma_median_frac=0.5, "

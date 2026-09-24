@@ -74,16 +74,9 @@ def simulate_training_sessions(
     pulse_generator_fn: Optional[Callable] = None,
     p_success_per_trial_fn: Optional[Callable] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Non-autoregressive session simulator.
+    """Simulate N iid sessions of T trials. Returns (theta (N, D), x (N, T*(2+P))).
 
-    Marmoset/mouse path (defaults): per-session p_success constant across trials,
-    pulses from `generate_pulses_torch` (XOR-style Bernoulli).
-
-    Human path (pass `pulse_generator_fn=generate_pulses_human_torch` and
-    `p_success_per_trial_fn=sample_p_success_human_cascade`): every trial gets a
-    fresh cascade-sampled p_R and two independent per-side Bernoulli pulses. The
-    non-AR path has no sequential dependency, so all N*T trials are sampled at
-    once.
+    p_success is per session unless `p_success_per_trial_fn` is given (human cascade).
     """
     N = int(num_sessions)
     T = int(num_trials)
@@ -103,7 +96,6 @@ def simulate_training_sessions(
         generator=gen,
     ).clamp(0.0, 1.0)
     if p_success_per_trial_fn is not None:
-        # Fresh per-trial p_R for every one of the N*T trials (human cascade).
         p_success_trial = p_success_per_trial_fn(NT, device=device, generator=gen)
     else:
         p_success_trial = (
@@ -260,22 +252,11 @@ def simulate_training_sessions_ar(
     pulse_generator_fn: Optional[Callable] = None,
     p_success_per_trial_fn: Optional[Callable] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Autoregressive variant: trials within a session are simulated sequentially
-    so the previous choice/outcome can feed into the next trial.
+    """Simulate N sessions with trials stepped sequentially (history-dependent models).
 
-    `simulate_batch_fn` must accept `prev_choice_signed` and `prev_outcome_signed`
-    kwargs (e.g. `simulate_rt_choice_batch_ar`).
-
-    Per-trial features stored as: [log_rt, choice, prev_choice_signed,
-    prev_outcome_signed, pulse_1..P], so trial_dim = 4 + P.
-
-    Marmoset path (defaults): per-session p_success is constant across trials,
-    and pulses are generated with `generate_pulses_torch` (XOR-style Bernoulli).
-
-    Human path (pass `pulse_generator_fn=generate_pulses_human_torch` and
-    `p_success_per_trial_fn=sample_p_success_human_cascade`): each trial gets
-    a fresh p_R via the cascade, and pulses are two independent Bernoullis
-    per side per bin.
+    `simulate_batch_fn` takes `prev_choice_signed` / `prev_outcome_signed` kwargs.
+    Per-trial features: [log_rt, choice, prev_choice_signed, prev_outcome_signed,
+    pulse_1..P]. Returns (theta (N, D), x (N, T*(4+P))).
     """
     N = int(num_sessions)
     T = int(num_trials)
@@ -324,7 +305,6 @@ def simulate_training_sessions_ar(
     _pulse_gen = pulse_generator_fn if pulse_generator_fn is not None else generate_pulses_torch
 
     for t in range(T):
-        # Per-trial p_R: cascade-sampled for human, constant per session for marmoset
         if p_success_per_trial_fn is not None:
             p_for_trial = p_success_per_trial_fn(N, device=device, generator=gen)
         else:
@@ -355,7 +335,6 @@ def simulate_training_sessions_ar(
             if idx.numel() == 0:
                 break
             M = idx.numel()
-            # Resample fresh p_R + pulses for the retry subset (same scheme as primary path)
             if p_success_per_trial_fn is not None:
                 p_sub = p_success_per_trial_fn(M, device=device, generator=gen)
             else:
@@ -432,17 +411,8 @@ def simulate_training_sessions_ar(
 
 # ---------------------------------------------------------------------------
 # Pre-simulated corpus IO
-#
-# Pre-simulating a large (theta, x) corpus to disk lets us decouple expensive
-# AR simulation from training: an SCC array job fans out chunks in parallel,
-# then training is a near-free DataLoader-style sample-from-RAM loop.
-#
-# On-disk layout:
-#   <root>/<model_name>/chunk_<idx:04d>.pt   # {'theta': (N,D), 'x': (N,Xdim), 'cfg': RunConfig}
-#   <root>/<model_name>/val_<idx:04d>.pt     # same shape; identified by filename
-#
-# Train chunks are sampled with replacement; val chunks are concatenated and
-# used as the held-out set.
+#   <root>/<model_name>/chunk_<idx:04d>.pt   # {'theta': (N,D), 'x': (N,Xdim), 'cfg': RunConfig, ...}
+#   <root>/<model_name>/val_<idx:04d>.pt     # same layout
 # ---------------------------------------------------------------------------
 
 
@@ -479,8 +449,6 @@ def simulate_chunk_to_disk(
     session_fn = simulate_training_sessions_ar if autoregressive else simulate_training_sessions
     extra = {}
     if pulse_generator_fn is not None or p_success_per_trial_fn is not None:
-        # Supported in both AR and non-AR session sims (human pulse generator +
-        # per-trial p_R cascade).
         extra["pulse_generator_fn"] = pulse_generator_fn
         extra["p_success_per_trial_fn"] = p_success_per_trial_fn
     theta, x = session_fn(
@@ -543,10 +511,7 @@ def load_corpus(
     autoregressive: bool,
     pattern: str = "chunk_*.pt",
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Load all chunks matching `pattern` from `dirpath` into one (theta, x) pair.
-
-    Returns concatenated (theta, x) tensors on CPU. Caller moves to device.
-    """
+    """Load and concatenate all chunks matching `pattern`; returns CPU (theta, x)."""
     files = sorted(glob.glob(os.path.join(dirpath, pattern)))
     if not files:
         raise FileNotFoundError(f"No corpus chunks matching {pattern!r} in {dirpath}")

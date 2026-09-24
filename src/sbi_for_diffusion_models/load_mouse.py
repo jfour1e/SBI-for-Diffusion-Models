@@ -1,22 +1,6 @@
 """Load the mouse pulse-task data into NPE-ready session tensors.
 
-Mouse task layout (from ALLspecies_trials_combined.csv, specie == "Mouse"):
-  * Pulse schedule is 10 Hz: PULSE_INTERVAL = 0.10 s, T_MAX = 5 s -> P = 50 bins.
-    Set SPECIES=mouse (run_config) so the module globals match.
-  * Difficulty is given by `stage_cat`: "100-0" (p=1.0), "90-10" (p=0.9),
-    "80-20" (p=0.8). The numeric `stage` column is 3/4/5 respectively.
-    `probflashright` is NaN for mice, so p_success is taken from stage_cat.
-  * Flash encoding is EXCLUSIVE, like the marmoset: exactly one side flashes
-    per bin (never both, never neither), so s_k in {-1, +1}. This differs from
-    the human task (independent Bernoullis, s_k in {-1, 0, +1}).
-  * Flash strings are RESPONSE-TERMINATED: len(flashes_left) == floor(rt/0.1)
-    == the number of pulses the animal actually experienced before responding.
-    There are no recorded pulses beyond the response, and no omissions/timeouts
-    (every trial has a left/right choice with rt in [0.1, 5.0]).
-  * Multiple sessions per animal (`session_datetime`); `correct_side` is present
-    for autoregressive win-stay/lose-shift threading.
-
-API matches load_marmoset_sessions / load_human_sessions.
+Expects SPECIES=mouse in run_config so PULSE_INTERVAL / T_MAX match the 10 Hz task.
 """
 from __future__ import annotations
 
@@ -28,8 +12,7 @@ from torch import Tensor
 
 from .run_config import PULSE_INTERVAL, T_MAX
 
-# Maximum number of pulse bins consistent with the current (mouse) config.
-P_MAX = int(round(float(T_MAX) / float(PULSE_INTERVAL)))  # 50 when SPECIES=mouse
+P_MAX = int(round(float(T_MAX) / float(PULSE_INTERVAL)))
 
 # stage_cat -> intended p_success (probability a pulse points to the correct side)
 STAGE_CAT_P_SUCCESS = {"100-0": 1.0, "90-10": 0.9, "80-20": 0.8}
@@ -42,13 +25,9 @@ def _flash_string_to_pulses(
     pulse_interval: float = float(PULSE_INTERVAL),
     p_max: int = P_MAX,
 ) -> np.ndarray:
-    """Encode one mouse trial as a (p_max,) signed-pulse vector in {-1, 0, +1}.
+    """Encode one trial as a (p_max,) vector: +1 right only, -1 left only, else 0.
 
-    Exclusive scheme: s_k = +1 if the right side flashed in bin k, -1 if the
-    left side flashed, 0 if neither (does not occur in real mouse data, but the
-    branch is kept for robustness). Strings are already response-terminated, so
-    n_perceived == string length; we still clamp by floor(rt/interval) and p_max
-    defensively.
+    Only the first floor(rt / pulse_interval) bins are filled.
     """
     n_shown = min(len(flashes_left), len(flashes_right), p_max)
     n_perceived = min(int(math.floor(rt / pulse_interval)), n_shown)
@@ -61,7 +40,6 @@ def _flash_string_to_pulses(
             pulses[k] = 1.0
         elif left_flash and not right_flash:
             pulses[k] = -1.0
-        # both or neither -> leave 0 (not expected in mouse data)
     return pulses
 
 
@@ -78,19 +56,12 @@ def load_mouse_sessions(
     min_trials: int = 64,
     autoregressive: bool = False,
 ) -> tuple[list[Tensor], list[dict]]:
-    """Load one mouse's behavioural data at one stage into NPE-ready sessions.
+    """Load one mouse at one stage_cat ("100-0" | "90-10" | "80-20").
 
-    `stage` is a stage_cat string ("100-0" | "90-10" | "80-20").
-
-    Returns `(sessions, meta)`:
-      sessions: list of 1-by-(T*trial_dim) float32 tensors, one per session.
-      meta:     parallel list of per-session summary dicts.
-
-    With `autoregressive=True`, per-trial features are
-    [log_rt, choice, prev_choice_signed, prev_outcome_signed, s_1..p_max]
-    (trial_dim = 4 + P); otherwise [log_rt, choice, s_1..p_max] (trial_dim = 2 + P).
-    Trial order within a session is preserved (sorted by trial_datetime if
-    present, else by `trial`, else row order) before AR threading.
+    Returns `(sessions, meta)`: a list of (1, T*trial_dim) float32 tensors, one per
+    session, and a parallel list of per-session summary dicts. Per-trial features are
+    [log_rt, choice, prev_choice_signed, prev_outcome_signed, s_1..p_max] if
+    `autoregressive`, else [log_rt, choice, s_1..p_max].
     """
     rng = np.random.default_rng(seed)
 

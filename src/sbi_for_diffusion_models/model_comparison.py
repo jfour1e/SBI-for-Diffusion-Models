@@ -1,36 +1,5 @@
-"""Model comparison / selection utilities for the NPE RT-choice family.
-
-NPE gives an amortized posterior q(theta | x) but no closed-form likelihood, so
-we cannot read off a pointwise log-likelihood directly. Two complementary tools
-are provided:
-
-1. `ppc_discrepancy`   — posterior-predictive check summarised to a scalar
-   discrepancy (standardised distance between observed summary statistics and
-   the posterior-predictive distribution of those statistics). Always available.
-
-2. `crossval_elpd` (recommended) — honest **held-out predictive ELPD** via
-   K-fold cross-validation. The amortized, permutation-invariant NPE posterior is
-   re-conditioned on the train fold (a cheap forward pass), so each held-out trial
-   is scored by log (1/S) sum_s p(y | theta_s) with NO importance sampling and NO
-   log-lik flooring. This sidesteps both failure modes of the PSIS path below
-   (the invalid IS correction for an amortized/synthetic-likelihood posterior, and
-   the floor that masks the Pareto-k diagnostic).
-
-3. `synthetic_loglik_matrix` + `elpd_psis_loo` — an approximate **expected log
-   predictive density** via PSIS-LOO (legacy). Because the simulator defines an implicit
-   likelihood p(rt, choice | theta, pulses[, history]), we estimate a per-trial,
-   per-posterior-draw log-likelihood by Monte-Carlo: for each posterior draw we
-   simulate R replicates of every observed trial (re-using the trial's realised
-   pulse sequence and, for AR models, its observed previous-trial choice/outcome),
-   then form a density over the binary `choice` (smoothed Bernoulli) times a
-   Gaussian-KDE over `log rt` within the matching choice. The resulting
-   [n_draws x n_trials] matrix is fed to ArviZ `loo` (PSIS-LOO), giving elpd_loo
-   with Pareto-k diagnostics. ELPD is computed on the observable (choice, log rt),
-   identically transformed for every model, so elpd differences are comparable.
-
-This is a *synthetic-likelihood* approximation, not an exact likelihood; the
-Monte-Carlo / KDE error is controlled by `n_replicates` and `n_draws`, and trials
-may be subsampled (`max_trials`) for tractability.
+"""Model comparison utilities: PPC discrepancy, simulated per-trial log-likelihoods,
+PSIS-LOO and K-fold cross-validated predictive density.
 """
 from __future__ import annotations
 
@@ -43,10 +12,6 @@ import torch
 from torch import Tensor
 
 
-# ---------------------------------------------------------------------------
-# Observed-session extraction
-# ---------------------------------------------------------------------------
-
 @dataclass
 class ObservedSession:
     log_rt: Tensor       # (N,)
@@ -54,7 +19,7 @@ class ObservedSession:
     pulses: Tensor       # (N, P) in {-1,0,+1}
     prev_choice: Tensor  # (N,) in {-1,0,+1}  (zeros if non-AR)
     prev_outcome: Tensor # (N,) in {-1,0,+1}  (zeros if non-AR)
-    correct_side: Tensor # (N,) in {0,1}  (1 = right is correct), from pulse sum
+    correct_side: Tensor # (N,) in {0,1}  (1 = right), from sign of pulse sum
 
     @property
     def n_trials(self) -> int:
@@ -79,10 +44,6 @@ def extract_observed(x_combined: Tensor, P: int, *, autoregressive: bool,
     correct_side = (pulses.sum(dim=1) > 0).to(torch.float32)
     return ObservedSession(log_rt, choice, pulses, prev_choice, prev_outcome, correct_side)
 
-
-# ---------------------------------------------------------------------------
-# Synthetic per-trial log-likelihood
-# ---------------------------------------------------------------------------
 
 def _masked_std(values: Tensor, mask: Tensor, counts: Tensor) -> Tensor:
     """Per-column std of `values` (R, N) over rows where `mask` is True."""
@@ -122,28 +83,14 @@ def synthetic_loglik_matrix(
     rt_min_count: int = 3,
     progress: Optional[Callable[[int, int], None]] = None,
 ) -> np.ndarray:
-    """Return a (S, N) pointwise log-likelihood matrix for one observed session.
+    """Return a (S, N) simulated pointwise log-likelihood matrix for one observed session.
 
-    For each posterior draw s, simulate `n_replicates` copies of every observed
-    trial under theta_s (re-using each trial's realised pulses and, for AR models,
-    its observed previous choice/outcome), then:
-        loglik[s, n] = log P(choice_n | theta_s)            # smoothed Bernoulli
-                     + log p(log_rt_n | choice_n, theta_s)
+        loglik[s, n] = log P(choice_n | theta_s) + log p(log_rt_n | choice_n, theta_s)
 
-    RT term (`rt_density`):
-      * "lognormal" (recommended for held-out CV): a Gaussian fit to the
-        matching-choice replicates' log RT — low variance, no per-point KDE noise,
-        and removes the Jensen down-bias that differs across models.
-      * "kde": Gaussian KDE (Scott bandwidth) over the matching-choice log RT
-        (legacy behaviour, kept for the PSIS-LOO path).
-
-    Low-count handling (`log_rt_floor`):
-      * If `log_rt_floor is None` (recommended for CV), trials with fewer than
-        `rt_min_count` matching replicates fall back to the *marginal* log-RT
-        density (Gaussian over all replicates) — a genuine density, not a clamp.
-      * If a float, trials below the count use that flat floor and the RT term is
-        also clamped below at it. This clamp tames PSIS importance-weight tails
-        but masks the Pareto-k diagnostic, so prefer None outside the PSIS path.
+    Each trial is re-simulated `n_replicates` times with its observed pulses (and history).
+    `rt_density` is "lognormal" (Gaussian on log RT) or "kde". Trials with fewer than
+    `rt_min_count` matching replicates use the marginal log-RT Gaussian if
+    `log_rt_floor` is None, else the constant floor (which also clamps the RT term).
     """
     dev = device or theta_draws.device
     theta_draws = theta_draws.to(dev)
@@ -157,7 +104,7 @@ def synthetic_loglik_matrix(
     prev_choice = obs.prev_choice.to(dev)
     prev_outcome = obs.prev_outcome.to(dev)
 
-    # Tile the N trials R times: block r occupies rows [r*N : (r+1)*N].
+    # block r occupies rows [r*N : (r+1)*N]
     pulses_rep = pulses.repeat(R, 1)                  # (R*N, P)
     prev_choice_rep = prev_choice.repeat(R)           # (R*N,)
     prev_outcome_rep = prev_outcome.repeat(R)
@@ -181,11 +128,9 @@ def synthetic_loglik_matrix(
         match = (choice_samp == choice_obs.unsqueeze(0))           # (R, N)
         counts = match.sum(dim=0).to(torch.float32)                # (N,)
 
-        # Smoothed Bernoulli for the observed choice
         p_choice = (counts + alpha) / (R + 2 * alpha)
         log_p_choice = torch.log(p_choice)
 
-        # RT log-density, conditioned on the matching-choice replicates.
         if rt_density == "lognormal":
             mean, std = _masked_mean_std(log_rt_samp, match, counts)
             log_p_rt_cond = _gauss_logpdf(log_rt_obs, mean, std.clamp_min(1e-3))
@@ -199,11 +144,8 @@ def synthetic_loglik_matrix(
         else:
             raise ValueError(f"rt_density must be 'lognormal' or 'kde', got {rt_density!r}")
 
-        # Low-count fallback for the RT term (too few matching-choice replicates).
         enough = counts >= rt_min_count
         if log_rt_floor is None:
-            # Marginal log-RT density (Gaussian over ALL replicates): a real
-            # density, so it does not game the importance weights / Pareto-k.
             mean_all = log_rt_samp.mean(dim=0)
             std_all = log_rt_samp.std(dim=0).clamp_min(1e-3)
             log_p_rt = torch.where(enough, log_p_rt_cond,
@@ -221,16 +163,11 @@ def synthetic_loglik_matrix(
 
 
 def elpd_psis_loo(loglik: np.ndarray) -> dict:
-    """PSIS-LOO from a (S_draws, N_obs) pointwise log-likelihood matrix via ArviZ.
-
-    Returns elpd_loo, se, p_loo, and Pareto-k diagnostics. Falls back to a plain
-    log-pointwise-predictive-density (lppd) estimate if ArviZ is unavailable.
-    """
+    """PSIS-LOO from a (S_draws, N_obs) log-likelihood matrix via ArviZ; lppd on failure."""
     S, N = loglik.shape
     try:
         import warnings
         import arviz as az
-        # ArviZ (>=0.12) requires a posterior group alongside log_likelihood.
         idata = az.from_dict(
             posterior={"_dummy": np.zeros((1, S))},
             log_likelihood={"y": loglik[np.newaxis, :, :]},  # (chain=1, draw=S, obs=N)
@@ -251,7 +188,7 @@ def elpd_psis_loo(loglik: np.ndarray) -> dict:
             elpd_loo_pointwise=np.asarray(res["loo_i"]).astype(np.float64),
         )
     except Exception as e:
-        # Fallback: log mean_s exp(loglik[s,n]) summed over n (lppd, not LOO).
+        # lppd fallback (not LOO)
         m = loglik.max(axis=0)
         lppd_i = m + np.log(np.mean(np.exp(loglik - m[np.newaxis, :]), axis=0))
         return dict(
@@ -263,10 +200,6 @@ def elpd_psis_loo(loglik: np.ndarray) -> dict:
         )
 
 
-# ---------------------------------------------------------------------------
-# Held-out cross-validated ELPD (no importance sampling)
-# ---------------------------------------------------------------------------
-
 def _subset_obs(obs: ObservedSession, idx) -> ObservedSession:
     t = torch.as_tensor(idx, device=obs.log_rt.device, dtype=torch.long)
     return ObservedSession(obs.log_rt[t], obs.choice[t], obs.pulses[t],
@@ -274,11 +207,7 @@ def _subset_obs(obs: ObservedSession, idx) -> ObservedSession:
 
 
 def _obs_to_flat(obs: ObservedSession, idx, autoregressive: bool, device) -> Tensor:
-    """Rebuild a flat (1, n*trial_dim) conditioning tensor from selected trials.
-
-    Trial layout matches `extract_observed`: [log_rt, choice, (prev_choice,
-    prev_outcome,)? pulses...].
-    """
+    """Rebuild a flat (1, n*trial_dim) conditioning tensor from selected trials."""
     o = _subset_obs(obs, idx)
     cols = [o.log_rt.unsqueeze(1), o.choice.unsqueeze(1)]
     if autoregressive:
@@ -306,22 +235,11 @@ def crossval_elpd(
     rng: Optional[np.random.Generator] = None,
     progress: Optional[Callable[[int, int], None]] = None,
 ) -> dict:
-    """Honest held-out predictive ELPD via K-fold cross-validation.
+    """K-fold held-out log predictive density, conditioning the posterior on the other folds.
 
-    For each fold, condition the (amortized, permutation-invariant) NPE posterior
-    on the *other* folds' trials, draw `n_draws` posterior samples, and score the
-    held-out fold's trials by their Monte-Carlo posterior-predictive density
-        elpd_n = log (1/S) sum_s p(y_n | theta_s).
-    No importance weights, no Pareto-k, no log-lik flooring — re-conditioning is a
-    cheap forward pass for an amortized posterior, so the PSIS-LOO reweighting
-    trick (and its failure modes) is unnecessary. The synthetic-likelihood MC/KDE
-    error is the only remaining approximation; control it with `n_replicates`,
-    `n_draws`, and `rt_density="lognormal"`.
+        elpd_n = log (1/S) sum_s p(y_n | theta_s)
 
-    Returns the same keys as `elpd_psis_loo` (elpd_loo / se / n_obs / method /
-    elpd_loo_pointwise) so it is a drop-in for the comparison script, plus
-    `n_folds` and `frac_low_count` (fraction of held-out trials whose observed
-    choice was rarely reproduced — a fit-quality flag).
+    Returns the same keys as `elpd_psis_loo`, plus `n_folds`.
     """
     dev = device or obs.log_rt.device
     N = obs.n_trials
@@ -342,7 +260,6 @@ def crossval_elpd(
             simulate_batch_fn, theta, obs_test, autoregressive=autoregressive,
             mu_sensory=mu_sensory, n_replicates=n_replicates, device=dev,
             generator=generator, rt_density=rt_density, log_rt_floor=None)
-        # log mean_s exp(ll[s, n]) per held-out trial (log-sum-exp, stable)
         m = ll.max(axis=0)
         pointwise[test_idx] = m + np.log(np.mean(np.exp(ll - m[np.newaxis, :]), axis=0))
         if progress is not None:
@@ -358,10 +275,6 @@ def crossval_elpd(
         method=f"cv{K}_{rt_density}", elpd_loo_pointwise=pointwise,
     )
 
-
-# ---------------------------------------------------------------------------
-# Posterior-predictive discrepancy
-# ---------------------------------------------------------------------------
 
 RT_QUANTILES = (0.1, 0.3, 0.5, 0.7, 0.9)
 
@@ -389,16 +302,11 @@ class PPCDiscrepancy:
 
 
 def ppc_discrepancy(obs_summary: np.ndarray, ppc_summaries: np.ndarray) -> PPCDiscrepancy:
-    """Standardised discrepancy between observed stats and PPC stat distribution.
-
-    obs_summary: (K,) observed summary stats.
-    ppc_summaries: (n_draws, K) posterior-predictive summary stats.
-    """
+    """Standardised discrepancy between observed stats (K,) and PPC stats (n_draws, K)."""
     names = ["acc", "p_right"] + [f"rt_q{int(q*100)}" for q in RT_QUANTILES]
     mean = np.nanmean(ppc_summaries, axis=0)
     std = np.nanstd(ppc_summaries, axis=0)
     z = np.abs(obs_summary - mean) / np.where(std > 1e-9, std, np.nan)
-    # two-sided PPC p-value per stat: fraction of draws at least as extreme
     p_two = []
     for k in range(ppc_summaries.shape[1]):
         col = ppc_summaries[:, k]

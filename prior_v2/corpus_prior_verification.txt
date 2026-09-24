@@ -1,0 +1,44 @@
+
+===== lapse_noleak_ar_v2 (marmoset) =====
+expected: a0~N(0.0497,0.7044)[sigmoid], v~N(-1.3042,0.3946)[exp], B~N(1.3276,0.4256)[exp], tau~N(0.9623,0.8954)[sigmoid], p_lapse~N(-2.6519,1.1662)[sigmoid], w_corr~N(0.0734,0.125)[identity], w_err~N(0.013,0.125)[identity]
+  chunk_0001.pt    N= 50000 max|mean-loc|/SE=   1.46  max|sd/scale-1|=0.0067
+  chunk_0002.pt    N= 50000 max|mean-loc|/SE=   1.92  max|sd/scale-1|=0.0043
+  chunk_0003.pt    N= 50000 max|mean-loc|/SE=   2.50  max|sd/scale-1|=0.0102
+  chunk_0004.pt    N= 50000 max|mean-loc|/SE=   1.36  max|sd/scale-1|=0.0062
+  chunk_0005.pt    N= 50000 max|mean-loc|/SE=   1.12  max|sd/scale-1|=0.0048
+  chunk_0006.pt    N= 50000 max|mean-loc|/SE=   1.36  max|sd/scale-1|=0.0097
+  chunk_0007.pt    N= 50000 max|mean-loc|/SE=   1.29  max|sd/scale-1|=0.0055
+  chunk_0008.pt    N= 50000 max|mean-loc|/SE=   1.78  max|sd/scale-1|=0.0044
+  chunk_0009.pt    N= 50000 max|mean-loc|/SE=   1.18  max|sd/scale-1|=0.0070
+  chunk_0010.pt    N= 50000 max|mean-loc|/SE=   1.48  max|sd/scale-1|=0.0072
+  val_0001.pt      N=  8192 max|mean-loc|/SE=   1.32  max|sd/scale-1|=0.0117
+  POOLED N=508192
+          a0  loc  +0.0497 vs mean  +0.0491   scale  0.7044 vs sd  0.7044
+           v  loc  -1.3042 vs mean  -1.3041   scale  0.3946 vs sd  0.3935
+           B  loc  +1.3276 vs mean  +1.3273   scale  0.4256 vs sd  0.4261
+         tau  loc  +0.9623 vs mean  +0.9632   scale  0.8954 vs sd  0.8948
+     p_lapse  loc  -2.6519 vs mean  -2.6530   scale  1.1662 vs sd  1.1683
+      w_corr  loc  +0.0734 vs mean  +0.0735   scale  0.1250 vs sd  0.1249
+       w_err  loc  +0.0130 vs mean  +0.0129   scale  0.1250 vs sd  0.1250
+
+===== lapse_noleak_ar_human_v2 (human) =====
+expected: a0~N(0.0063,0.25)[sigmoid], v~N(-0.5803,0.549)[exp], B~N(1.1241,0.6584)[exp], tau~N(0.1072,1.5531)[sigmoid], p_lapse~N(-3.6957,0.8169)[sigmoid], w_corr~N(0.0484,0.125)[identity], w_err~N(-0.0771,0.213)[identity]
+  chunk_0001.pt    N= 50000 max|mean-loc|/SE=   2.16  max|sd/scale-1|=0.0063
+  chunk_0002.pt    N= 50000 max|mean-loc|/SE=   1.86  max|sd/scale-1|=0.0062
+  chunk_0003.pt    N= 50000 max|mean-loc|/SE=   1.41  max|sd/scale-1|=0.0028
+  chunk_0004.pt    N= 50000 max|mean-loc|/SE=   1.87  max|sd/scale-1|=0.0045
+  chunk_0005.pt    N= 50000 max|mean-loc|/SE=   0.59  max|sd/scale-1|=0.0061
+  chunk_0006.pt    N= 50000 max|mean-loc|/SE=   1.62  max|sd/scale-1|=0.0049
+  chunk_0007.pt    N= 50000 max|mean-loc|/SE=   1.86  max|sd/scale-1|=0.0039
+  chunk_0008.pt    N= 50000 max|mean-loc|/SE=   1.55  max|sd/scale-1|=0.0049
+  chunk_0009.pt    N= 50000 max|mean-loc|/SE=   1.31  max|sd/scale-1|=0.0064
+  chunk_0010.pt    N= 50000 max|mean-loc|/SE=   1.38  max|sd/scale-1|=0.0077
+  val_0001.pt      N=  8192 max|mean-loc|/SE=   1.89  max|sd/scale-1|=0.0074
+  POOLED N=508192
+          a0  loc  +0.0063 vs mean  +0.0063   scale  0.2500 vs sd  0.2498
+           v  loc  -0.5803 vs mean  -0.5809   scale  0.5490 vs sd  0.5490
+           B  loc  +1.1241 vs mean  +1.1238   scale  0.6584 vs sd  0.6572
+         tau  loc  +0.1072 vs mean  +0.1092   scale  1.5531 vs sd  1.5514
+     p_lapse  loc  -3.6957 vs mean  -3.6944   scale  0.8169 vs sd  0.8176
+      w_corr  loc  +0.0484 vs mean  +0.0483   scale  0.1250 vs sd  0.1250
+       w_err  loc  -0.0771 vs mean  -0.0772   scale  0.2130 vs sd  0.2127

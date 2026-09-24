@@ -1,24 +1,5 @@
-"""Posterior-predictive diagnostics shared by the fit and comparison scripts.
-
-Three families of checks (per the analysis plan):
-
-1. **RT distribution** — simulated vs real, quantified by a distributional
-   distance (Wasserstein-1 on log-RT, robust to the heavy RT tail; plus the
-   two-sample KS statistic). Lower = better.
-
-2. **Choice accuracy / psychometric** — does the model predict the right
-   accuracy, and the right *shape* of P(choose right) as a function of the net
-   pulse evidence (the psychometric curve)?
-
-3. **Autoregressive structure** — does the data show sensible sequential
-   dependencies (win-stay/lose-shift, lag-1 choice autocorrelation), and does
-   the model reproduce them? An iid (non-AR) model predicts no dependency
-   (P(stay)≈0.5, autocorr≈0), so this is the key check that distinguishes the
-   AR model from the non-AR one.
-
-All functions are framework-light (numpy + scipy + matplotlib) and operate on
-already-extracted per-trial arrays, so they work for any species.
-"""
+"""Posterior-predictive diagnostics: RT distribution distance, psychometric curve,
+win-stay/lose-shift statistics, and a 6-panel PPC figure."""
 from __future__ import annotations
 
 from typing import Optional
@@ -32,9 +13,6 @@ except Exception:  # pragma: no cover
     ks_2samp = None
 
 
-# ---------------------------------------------------------------------------
-# 1. RT distribution distance
-# ---------------------------------------------------------------------------
 
 def rt_distribution_distance(real_rt: np.ndarray, sim_rt: np.ndarray) -> dict:
     """Distance between real and simulated RT distributions (non-timeout only).
@@ -55,9 +33,6 @@ def rt_distribution_distance(real_rt: np.ndarray, sim_rt: np.ndarray) -> dict:
     )
 
 
-# ---------------------------------------------------------------------------
-# 2. Psychometric: P(choose right) vs net pulse evidence
-# ---------------------------------------------------------------------------
 
 def psychometric_curve(net_evidence: np.ndarray, choice_right: np.ndarray,
                        *, bins: Optional[np.ndarray] = None, n_bins: int = 11) -> tuple:
@@ -87,9 +62,6 @@ def psychometric_curve(net_evidence: np.ndarray, choice_right: np.ndarray,
     return np.array(centers), np.array(pr), np.array(n)
 
 
-# ---------------------------------------------------------------------------
-# 3. Autoregressive (sequential) choice structure
-# ---------------------------------------------------------------------------
 
 def ar_choice_stats(choice_signed: np.ndarray,
                     prev_choice_signed: np.ndarray,
@@ -129,9 +101,6 @@ def ar_choice_stats(choice_signed: np.ndarray,
                 wsls_index=wsls, lag1_choice_autocorr=lag1)
 
 
-# ---------------------------------------------------------------------------
-# Plotting: a 6-panel PPC figure covering all three checks
-# ---------------------------------------------------------------------------
 
 def plot_ppc_panels(real: dict, sim: dict, *, label: str, outpath: str,
                     t_max: float, ar: bool, n_ppc: int) -> dict:

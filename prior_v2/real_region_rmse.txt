@@ -1,0 +1,28 @@
+
+===== mar: RMSE restricted to the REAL-SUBJECT range, per parameter =====
+   param             real range   n_v1   rmse_v1   n_v2   rmse_v2   v2/v1  frac_v1  frac_v2
+      a0 [  0.2283,  0.8068]    995    0.0180    938    0.0158   0.876    0.995    0.938
+       v [  0.1142,  0.5972]    155    0.0423    966    0.0309   0.729    0.155    0.966
+       B [  2.2572, 10.8727]    713    0.3452    877    0.3163   0.916    0.713    0.877
+     tau [  0.3174,  0.9559]    663    0.0172    961    0.0447   2.604    0.663    0.961
+ p_lapse [  0.0038,  0.2744]    998    0.0121    931    0.0235   1.937    0.998    0.931
+  w_corr [ -0.1292,  0.3303]    599    0.0184    921    0.0161   0.874    0.599    0.921
+   w_err [ -0.1854,  0.2819]    639    0.0405    930    0.0330   0.816    0.639    0.930
+  geometric-mean RMSE ratio v2/v1 = 1.112
+
+===== hum: RMSE restricted to the REAL-SUBJECT range, per parameter =====
+   param             real range   n_v1   rmse_v1   n_v2   rmse_v2   v2/v1  frac_v1  frac_v2
+      a0 [  0.3664,  0.5786]    581    0.0226    877    0.0191   0.847    0.581    0.877
+       v [  0.1676,  0.9879]    485    0.1174    835    0.0873   0.744    0.485    0.835
+       B [  1.2576,  8.9158]    983    0.3023    861    0.2864   0.947    0.983    0.861
+     tau [  0.0293,  0.9630]    977    0.0210    973    0.0659   3.134    0.977    0.973
+ p_lapse [  0.0097,  0.0714]    735    0.0167    804    0.0150   0.900    0.735    0.804
+  w_corr [ -0.0334,  0.2068]    334    0.0291    623    0.0246   0.843    0.334    0.623
+   w_err [ -0.5707,  0.3259]    905    0.0459    966    0.0469   1.021    0.905    0.966
+  geometric-mean RMSE ratio v2/v1 = 1.055
+
+===== v recovery by quintile of true v (absolute RMSE) =====
+baseline_marmoset      v range [0.226,6.572]  RMSE by quintile 0.0447 0.0644 0.1144 0.1642 0.5904   top-quintile share of SSE = 88.30%
+v2_marmoset            v range [0.087,1.015]  RMSE by quintile 0.0233 0.0282 0.0294 0.0315 0.0473   top-quintile share of SSE = 41.16%
+baseline_human         v range [0.240,5.512]  RMSE by quintile 0.0991 0.1174 0.1669 0.2333 0.5592   top-quintile share of SSE = 74.70%
+v2_human               v range [0.088,3.424]  RMSE by quintile 0.0800 0.0733 0.0746 0.1093 0.2676   top-quintile share of SSE = 70.98%

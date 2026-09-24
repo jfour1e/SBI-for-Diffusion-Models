@@ -1,29 +1,10 @@
-"""Fit a trained mouse NPE to every mouse at every stage, run posterior
-predictive checks, and test parameters across genotype (WT / SHANK3-HET /
-SHANK3-HOM) and condition (stage_cat).
+"""Fit the mouse NPE to every (mouse, stage) cell, run PPCs, and test parameters
+across genotype and stage.
 
-Mirrors scripts/fit_all_marmosets_all_stages.py but for the mouse task:
-  * data come from ALLspecies_trials_combined.csv (specie == "Mouse")
-  * stages are stage_cat strings: 100-0 (p=1.0), 90-10 (p=0.9), 80-20 (p=0.8)
-  * three genotype groups instead of two
-  * the mouse timescale (P=50, T_MAX=5 s) is set by SPECIES=mouse, which is
-    asserted against the loaded checkpoint to prevent a timescale mismatch.
-
-Usage
------
+Usage:
     SPECIES=mouse MODEL_NAME=lapse_noleak_ar_mouse python scripts/fit_all_mice.py
     SPECIES=mouse MODEL_NAME=lapse_noleak_mouse  OUTDIR=group_outputs_mice_noar \
         python scripts/fit_all_mice.py
-
-Outputs (default OUTDIR=group_outputs_mice)
--------------------------------------------
-  manifest.json
-  all_mice_all_stages.csv            # tidy: one row per (animal, stage)
-  per_stage_group_tests.csv          # pairwise Welch + MWU per (param, stage, group-pair)
-  cross_condition_tests.csv          # genotype × stage cluster-robust ANOVA per param
-  stage_x_group_lines.png            # mean ± SEM trajectory across stages
-  per_stage/<stage>/group_box_strip.png
-  animals/<animal>/<stage>/posterior_combined.npy, summary.txt, ppc_combined.png
 """
 from __future__ import annotations
 
@@ -153,8 +134,7 @@ def simulate_from_posterior(posterior_samples: np.ndarray, n_ppc: int,
                 p_success=p_success,
             )
             rt_i = x_raw_i[:, 0]
-            # mask unperceived pulses (after RT) so net evidence matches the
-            # response-terminated real data
+            # zero out pulses after the RT
             pulses_m = mask_unperceived_pulses(pulses, rt_i, float(PULSE_INTERVAL))
             pulses_m = torch.nan_to_num(pulses_m, nan=0.0).cpu().numpy()
             all_rt.append(rt_i.cpu().numpy().astype(np.float32))

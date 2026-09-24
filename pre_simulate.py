@@ -1,9 +1,5 @@
 #!/usr/bin/env python
-"""Pre-simulate one chunk of (theta, x) pairs to disk.
-
-Designed for SCC array jobs: each task index becomes one chunk. With AR models
-the simulator is sequential-in-T, so spreading chunk generation across many
-nodes is much faster than online simulation inside the training loop.
+"""Pre-simulate one chunk of (theta, x) pairs to disk (one chunk per SCC array task).
 
 Env vars:
   MODEL_NAME           required, e.g. lapse_noleak_ar

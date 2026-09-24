@@ -1,13 +1,7 @@
-"""Prior predictive check for RT-choice models.
+"""Prior predictive check: simulate sessions from the prior and plot parameter
+marginals, RT distribution, accuracy, timeout rate and median RT.
 
-Draws N sessions from the prior, simulates behavioral data, and writes:
-  1. prior marginal parameter distributions
-  2. pooled RT histogram (non-timeout)
-  3. per-session choice accuracy
-  4. per-session timeout rate
-  5. per-session median RT
-
-Environment overrides: MODEL_NAME ("base"|"lapse"), N_SESSIONS, SEED, OUTDIR.
+Env: MODEL_NAME, N_SESSIONS, SEED, OUTDIR.
 """
 from __future__ import annotations
 
@@ -21,7 +15,7 @@ import matplotlib.pyplot as plt
 
 torch.distributions.Distribution.set_default_validate_args(False)
 
-from sbi_for_diffusion_models.model_specs import select_model
+from sbi_for_diffusion_models.model_specs import select_model, simulation_overrides_for
 from sbi_for_diffusion_models.models.rt_choice_model import max_num_pulses
 from sbi_for_diffusion_models.data_simulator import (
     simulate_training_sessions,
@@ -216,9 +210,15 @@ def main() -> None:
     if hasattr(prior_theta, "to"):
         prior_theta.to(dev)
 
+    # Task-specific simulation settings (e.g. human pulse generator, T).
+    overrides = simulation_overrides_for(MODEL_NAME)
     P = max_num_pulses()
-    T = int(cfg.NUM_TRIALS_OBS)
+    T = int(overrides.get("num_trials_per_session", cfg.NUM_TRIALS_OBS))
+    pulse_generator_fn = overrides.get("pulse_generator_fn")
+    p_success_per_trial_fn = overrides.get("p_success_per_trial_fn")
     print(f"P={P}, T={T}, ar={autoregressive}")
+    print(f"overrides: pulse_generator={getattr(pulse_generator_fn, '__name__', None)}, "
+          f"p_success_per_trial={getattr(p_success_per_trial_fn, '__name__', None)}")
 
     session_fn = simulate_training_sessions_ar if autoregressive else simulate_training_sessions
 
@@ -230,12 +230,12 @@ def main() -> None:
         simulate_batch_fn=simulate_batch_fn,
         device=dev,
         mu_sensory=float(cfg.MU_SENSORY),
-        # Sample p_success per session from the mixed training values (matches
-        # how the corpus is generated), rather than a single fixed condition.
         p_success=cfg.P_SUCCESS_TRAIN_VALUES,
         P=P,
         log_rt=bool(cfg.LOG_RT_MANUALLY),
         seed=SEED,
+        pulse_generator_fn=pulse_generator_fn,
+        p_success_per_trial_fn=p_success_per_trial_fn,
     )
 
     data = unpack_sessions(

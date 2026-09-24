@@ -1,27 +1,8 @@
 #!/usr/bin/env python
-"""Task 2 of HIERARCHICAL_PLAN.md: is marmoset `a0` bimodal, or merely heavy-tailed?
+"""Check whether a unit-level posterior marginal (default `a0`) is bimodal: fit 1- vs
+2-component GMMs in unconstrained space for the highest- and lowest-kurtosis units.
 
-Task 1 found marmoset `a0` has median excess kurtosis 17.5 (90th percentile 197) in
-unconstrained space, and confirmed it is not a transform artifact. That leaves two very
-different possibilities:
-
-  heavy-tailed  -> a Gaussian summary still centres on the right place; the approximation
-                   overstates uncertainty a little and the group contrast survives.
-  bimodal       -> the Gaussian mean sits in a valley the posterior actively disfavours,
-                   so the `a0` contrast (and its variance components) are reporting a
-                   value the data argue against, and no stage-2 diagnostic would catch it.
-
-Method: for the worst-kurtosis units, fit 1- vs 2-component Gaussian mixtures to the
-unconstrained `a0` marginal and compare BIC. When 2 components win, report the mode
-separation and — the decision-relevant number — the mixture density at the Gaussian mean
-relative to the density at the tallest mode. A low ratio means the Gaussian summary is
-centred where the posterior has little mass.
-
-Low-kurtosis marmoset units and the human units serve as controls: the method must call
-those unimodal, or it is not discriminating anything.
-
-Usage
------
+Usage:
     python scripts/hierarchical_a0_check.py
     N_WORST=10 PARAM=a0 python scripts/hierarchical_a0_check.py
 """
@@ -45,7 +26,7 @@ PARAM = os.environ.get("PARAM", "a0")
 N_WORST = int(os.environ.get("N_WORST", "10"))
 N_CONTROL = int(os.environ.get("N_CONTROL", "10"))
 SEED = int(os.environ.get("SEED", "0"))
-# Below this density ratio, the Gaussian mean is judged to sit in a valley.
+# mixture density at the mean / peak density below this -> "mean in valley"
 VALLEY_RATIO = float(os.environ.get("VALLEY_RATIO", "0.5"))
 
 SOURCES = [
@@ -69,7 +50,6 @@ def fit_mixture(x: np.ndarray, seed: int = SEED) -> dict:
     sds = np.sqrt(g2.covariances_.ravel()[order])
     sep = abs(means[1] - means[0]) / np.sqrt(np.mean(sds ** 2))
 
-    # Density of the 2-component fit at the plain Gaussian mean, vs its tallest point.
     grid = np.linspace(x.min(), x.max(), 2001).reshape(-1, 1)
     dens = np.exp(g2.score_samples(grid))
     dens_at_mean = float(np.exp(g2.score_samples(np.array([[x.mean()]])))[0])

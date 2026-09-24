@@ -1,80 +1,70 @@
 # SBI-for-Diffusion-Models
 
-Simulation-based inference (SBI) for a pulse-based drift–diffusion model using
-session-level Neural Posterior Estimation (NPE).
-
-Train once on many simulated sessions, then sample posteriors quickly for new
-sessions without MCMC. The project uses [`uv`](https://github.com/astral-sh/uv)
-for environment management.
+Neural posterior estimation (NPE, via [`sbi`](https://github.com/sbi-dev/sbi)) for a
+bounded pulse accumulator fit to reaction times and choices from a pulse-based
+decision task. Marmoset, human and mouse data share the same machinery.
 
 ## Model
 
-Pulse-driven OU accumulator with absorbing bounds. Two variants:
+A Brownian accumulator between absorbing bounds at `0` and `B`, kicked by `v · s_k`
+at each pulse, with a non-decision time, a lapse mode, and a start point shifted by
+the previous trial's choice and outcome. The production model is `lapse_noleak_ar`:
 
-- `models/rt_choice_model.py` — base model with parameters
-  `[a0, lam, v, B, tau]`.
-- `models/lapse_rt_choice_model.py` — adds a lapse rate `p_lapse`; used as the
-  default in pipelines.
+| param | support | meaning |
+|---|---|---|
+| `a0` | (0, 1) | starting point, as a fraction of `B` |
+| `v` | (0, ∞) | per-pulse evidence kick |
+| `B` | (0, ∞) | decision boundary |
+| `tau` | (0, 1) s | non-decision time |
+| `p_lapse` | (0, 1) | probability of a uniform-random response |
+| `w_corr` | ℝ | start-point shift after a correct trial |
+| `w_err` | ℝ | start-point shift after an error |
 
-Each session is `T` trials of `(rt, choice, pulse_1, ..., pulse_P)` flattened
-to a single vector of length `T * (2 + P)` and used as the NPE conditioning
-vector.
+Model variants and species-specific settings are selected with `MODEL_NAME` and
+`SPECIES`. See `src/sbi_for_diffusion_models/model_specs.py` and `run_config.py`.
 
 ## Installation
 
-Requires Python ≥ 3.11 and `uv`.
+Requires Python ≥ 3.11 and [`uv`](https://github.com/astral-sh/uv).
 
 ```bash
-curl -LsSf https://astral.sh/uv/install.sh | sh
 uv venv .venv
 source .venv/bin/activate
-uv pip install -e .
 uv sync
 ```
 
+The stage-2 hierarchical scripts (`scripts/hierarchical_*.py`) also need `jax` and
+`numpyro`, which `pyproject.toml` does not list.
+
 ## Pipeline
 
-1. **Train** an amortized NPE on simulated sessions mixed across
-   `P_SUCCESS_TRAIN_VALUES`:
+1. Pre-simulate a training corpus (CPU; one chunk per array task):
    ```bash
-   python train_mixed_npe.py
+   MODEL_NAME=lapse_noleak_ar_v2 N_SESSIONS=... CHUNK_INDEX=0 python pre_simulate.py
    ```
-2. **Fit marmoset data** at every (animal, stage), with optional posterior
-   predictive checks:
+2. Train the NPE from the corpus (GPU):
    ```bash
-   python scripts/fit_all_marmosets_all_stages.py
+   MODEL_NAME=lapse_noleak_ar_v2 NPE_NUM_STEPS=... python train_from_corpus.py
    ```
-3. **Engaged-sessions-only refit** of the marmoset fits, plus the engaged-vs-all
-   group comparison — see [`ENGAGED_REFIT.md`](ENGAGED_REFIT.md):
-   ```bash
-   bash submit_fit_marmosets_engaged.sh
-   ```
-4. **Diagnostics**:
-   - `scripts/prior_predictive_check.py` — verify the prior produces plausible
-     RT / accuracy ranges before training.
-   - `scripts/posterior_update_check.py` — measure per-parameter posterior
-     contraction on simulated data.
-   - `scripts/rt_choice_pipeline_sbc.py` — Simulation-Based Calibration rank
-     histograms.
+   `train_mixed_npe.py` simulates on the fly instead, and is the CPU / quick-iteration path.
+3. Fit data:
+   - marmoset: `scripts/fit_all_marmosets_all_stages.py`, `scripts/fit_marmoset_sessions.py`
+   - human: `scripts/fit_all_humans.py`
+   - mouse: `scripts/fit_all_mice.py`
+4. Stage-2 population model: `scripts/hierarchical_fit.py`, then
+   `scripts/hierarchical_validate.py` and `scripts/hierarchical_report.py`.
+
+Diagnostics: `scripts/prior_predictive_check.py`, `scripts/posterior_update_check.py`,
+`scripts/rt_choice_pipeline_sbc.py`, `scripts/score_npe_checkpoint.py`.
 
 ## Configuration
 
-All hyperparameters live in
-[`src/sbi_for_diffusion_models/run_config.py`](src/sbi_for_diffusion_models/run_config.py).
-Key knobs:
+Hyperparameters live in `src/sbi_for_diffusion_models/run_config.py`, and most can be
+overridden with environment variables. `SPECIES` sets the task timescale (pulse interval,
+`T_MAX`, number of pulses). It must be the same at training and fitting time.
 
-| Parameter | Description |
-|----------|-------------|
-| `NUM_TRIALS_OBS` | Trials per observed dataset |
-| `P_SUCCESS` | Single-condition stimulus reliability for diagnostic / inference simulations |
-| `P_SUCCESS_TRAIN_VALUES` | Reliability values sampled across sessions when training one mixed NPE |
-| `NPE_SESSIONS_PER_STEP` | Sessions simulated per training step |
-| `NPE_NUM_STEPS` | Total training steps |
-| `NPE_HIDDEN_FEATURES` | Flow network hidden dimension |
-| `NPE_NUM_TRANSFORMS` | NSF coupling layers |
-| `NPE_NUM_BINS` | Spline bins per transform |
-| `NPE_EMBEDDING_OUTPUT_DIM` | Session embedding dimension |
-| `NPE_POSTERIOR_SAMPLES` | Posterior samples drawn at inference |
-| `RUN_SBC` | Enable Simulation-Based Calibration |
-| `NPE_SBC_NUM_DATASETS` | Number of SBC datasets |
-| `NPE_SBC_POST_SAMPLES` | Posterior samples per SBC dataset |
+## Tests
+
+```bash
+pytest tests
+```

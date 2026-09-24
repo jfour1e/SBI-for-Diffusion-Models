@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import math
 import os
+import time
 from typing import Optional, Sequence, Callable
 
 import numpy as np
@@ -18,6 +20,49 @@ from sbi_for_diffusion_models.data_simulator import (
     load_corpus,
 )
 from sbi_for_diffusion_models.Embeddings import PermutationInvariantEmbedding
+
+
+def _build_lr_scheduler(cfg, optimizer, num_steps: int):
+    """Return `(scheduler, description)`; scheduler is None for "constant".
+
+    "cosine": linear warmup over NPE_LR_WARMUP_STEPS, then cosine decay to NPE_LR_MIN
+    at step NPE_LR_COSINE_STEPS (0 means `num_steps`).
+    """
+    base_lr = float(getattr(cfg, "NPE_LR", 5e-4))
+    kind = str(getattr(cfg, "NPE_LR_SCHEDULE", "constant") or "constant").strip().lower()
+
+    if kind in ("", "constant", "none", "off"):
+        return None, f"constant lr={base_lr:g}"
+
+    if kind != "cosine":
+        raise ValueError(
+            f"Unknown NPE_LR_SCHEDULE={kind!r}; supported: 'constant', 'cosine'"
+        )
+
+    warmup = max(0, int(getattr(cfg, "NPE_LR_WARMUP_STEPS", 0)))
+    horizon = int(getattr(cfg, "NPE_LR_COSINE_STEPS", 0)) or int(num_steps)
+    min_lr = float(getattr(cfg, "NPE_LR_MIN", 0.0))
+    min_frac = 0.0 if base_lr <= 0 else min(1.0, max(0.0, min_lr / base_lr))
+
+    def lr_lambda(step: int) -> float:
+        if warmup > 0 and step < warmup:
+            return float(step + 1) / float(warmup)
+        span = max(1, horizon - warmup)
+        progress = min(1.0, max(0.0, (step - warmup) / span))
+        cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
+        return min_frac + (1.0 - min_frac) * cosine
+
+    scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
+    desc = (
+        f"cosine peak={base_lr:g} warmup={warmup} "
+        f"floor={min_lr:g} horizon={horizon}"
+    )
+    if horizon > int(num_steps):
+        desc += (
+            f"  [WARNING: horizon {horizon} > num_steps {num_steps}; "
+            f"lr will only reach {base_lr * lr_lambda(int(num_steps) - 1):.3g}]"
+        )
+    return scheduler, desc
 
 
 def _pick_session_simulator(autoregressive: bool) -> Callable:
@@ -56,7 +101,19 @@ def _build_npe_estimator_builder(cfg, embedding_net):
     )
 
 
-def _simulate_dummy_batch(cfg, prior_theta, *, simulate_batch_fn: Callable, dev: torch.device, seed: int, T: int, P: int, autoregressive: bool = False):
+def _simulate_dummy_batch(
+    cfg,
+    prior_theta,
+    *,
+    simulate_batch_fn: Callable,
+    dev: torch.device,
+    seed: int,
+    T: int,
+    P: int,
+    autoregressive: bool = False,
+    pulse_generator_fn: Optional[Callable] = None,
+    p_success_per_trial_fn: Optional[Callable] = None,
+):
     session_fn = _pick_session_simulator(autoregressive)
     return session_fn(
         prior_theta,
@@ -69,6 +126,8 @@ def _simulate_dummy_batch(cfg, prior_theta, *, simulate_batch_fn: Callable, dev:
         P=P,
         log_rt=bool(cfg.LOG_RT_MANUALLY),
         seed=int(seed),
+        pulse_generator_fn=pulse_generator_fn,
+        p_success_per_trial_fn=p_success_per_trial_fn,
     )
 
 
@@ -84,7 +143,14 @@ def train_npe_session(
     checkpoint_path: Optional[str] = None,
     checkpoint_every: int = 0,
     autoregressive: bool = False,
+    pulse_generator_fn: Optional[Callable] = None,
+    p_success_per_trial_fn: Optional[Callable] = None,
 ):
+    """NPE training with fresh simulations every step.
+
+    `pulse_generator_fn` / `p_success_per_trial_fn` come from
+    `model_specs.simulation_overrides_for`; None uses the default (marmoset) task.
+    """
     dev = torch.device(device)
     torch.manual_seed(int(seed))
 
@@ -107,6 +173,8 @@ def train_npe_session(
         T=T,
         P=P,
         autoregressive=autoregressive,
+        pulse_generator_fn=pulse_generator_fn,
+        p_success_per_trial_fn=p_success_per_trial_fn,
     )
     theta_dummy = theta_dummy.to(dev, dtype=torch.float32)
     x_dummy = x_dummy.to(dev, dtype=torch.float32)
@@ -141,6 +209,8 @@ def train_npe_session(
             log_rt=bool(cfg.LOG_RT_MANUALLY),
             seed=int(seed + val_seed_offset),
             warn_on_timeouts=False,
+            pulse_generator_fn=pulse_generator_fn,
+            p_success_per_trial_fn=p_success_per_trial_fn,
         )
         theta_val = theta_val.to(dev, dtype=torch.float32)
         x_val = x_val.to(dev, dtype=torch.float32)
@@ -153,10 +223,13 @@ def train_npe_session(
     sess_per_step = int(getattr(cfg, "NPE_SESSIONS_PER_STEP", 8))
     num_steps = int(getattr(cfg, "NPE_NUM_STEPS", 10_000))
 
+    lr_scheduler, lr_sched_desc = _build_lr_scheduler(cfg, optimizer, num_steps)
+
     print(
         f"[NPE] device={dev}, sess_per_step={sess_per_step}, "
         f"num_steps={num_steps}, lr={lr}, val={'on' if use_val else 'off'}"
     )
+    print(f"[NPE] lr schedule: {lr_sched_desc}")
 
     ema_beta = float(getattr(cfg, "NPE_EMA_BETA", 0.98))
     ema = None
@@ -187,8 +260,12 @@ def train_npe_session(
         density_estimator.train()
         return total / max(1, count)
 
+    sim_secs = 0.0
+    opt_secs = 0.0
+
     for step in range(num_steps):
 
+        _t_sim = time.perf_counter()
         with torch.no_grad():
             theta_b, x_b = session_fn(
                 prior_theta,
@@ -202,21 +279,38 @@ def train_npe_session(
                 log_rt=bool(cfg.LOG_RT_MANUALLY),
                 seed=sim_seed_base + step,
                 warn_on_timeouts=False,
+                pulse_generator_fn=pulse_generator_fn,
+                p_success_per_trial_fn=p_success_per_trial_fn,
             )
             theta_b = theta_b.to(dev, dtype=torch.float32)
             x_b = x_b.to(dev, dtype=torch.float32)
+        sim_secs += time.perf_counter() - _t_sim
 
+        _t_opt = time.perf_counter()
         optimizer.zero_grad(set_to_none=True)
         losses = density_estimator.loss(theta_b, condition=x_b)
         loss = losses.mean()
         loss.backward()
         optimizer.step()
+        if lr_scheduler is not None:
+            lr_scheduler.step()
+        opt_secs += time.perf_counter() - _t_opt
 
         li = float(loss.item())
         ema = li if ema is None else ema_beta * ema + (1.0 - ema_beta) * li
 
         if (step + 1) % 50 == 0:
-            print(f"step {step + 1}: loss={li:.4f} ema={ema:.4f}")
+            n = step + 1
+            lr_note = (
+                f" lr={optimizer.param_groups[0]['lr']:.3g}"
+                if lr_scheduler is not None
+                else ""
+            )
+            print(
+                f"step {n}: loss={li:.4f} ema={ema:.4f}{lr_note} "
+                f"[sim={sim_secs / n:.3f}s/step opt={opt_secs / n:.3f}s/step "
+                f"tot={(sim_secs + opt_secs) / n:.3f}s/step]"
+            )
 
         if use_val and (step + 1) % val_every == 0:
             val_loss = _compute_val_loss()
@@ -289,12 +383,7 @@ def train_npe_session_from_corpus(
     checkpoint_every: int = 0,
     autoregressive: bool = False,
 ):
-    """Train NPE from a pre-simulated corpus on disk.
-
-    `corpus_train_dir` and (optional) `corpus_val_dir` are directories of chunk
-    `.pt` files written by `pre_simulate.py`. All chunks must share theta_dim,
-    x_dim, and autoregressive flag.
-    """
+    """Train NPE from chunk files written by `pre_simulate.py`."""
     dev = torch.device(device)
     torch.manual_seed(int(seed))
 
@@ -344,10 +433,13 @@ def train_npe_session_from_corpus(
     sess_per_step = int(getattr(cfg, "NPE_SESSIONS_PER_STEP", 8))
     num_steps = int(getattr(cfg, "NPE_NUM_STEPS", 10_000))
 
+    lr_scheduler, lr_sched_desc = _build_lr_scheduler(cfg, optimizer, num_steps)
+
     print(
         f"[NPE] device={dev}, sess_per_step={sess_per_step}, "
         f"num_steps={num_steps}, lr={lr}, val={'on' if use_val else 'off'}"
     )
+    print(f"[NPE] lr schedule: {lr_sched_desc}")
 
     ema_beta = float(getattr(cfg, "NPE_EMA_BETA", 0.98))
     ema = None
@@ -383,12 +475,19 @@ def train_npe_session_from_corpus(
         loss = losses.mean()
         loss.backward()
         optimizer.step()
+        if lr_scheduler is not None:
+            lr_scheduler.step()
 
         li = float(loss.item())
         ema = li if ema is None else ema_beta * ema + (1.0 - ema_beta) * li
 
         if (step + 1) % 50 == 0:
-            print(f"step {step + 1}: loss={li:.4f} ema={ema:.4f}")
+            lr_note = (
+                f" lr={optimizer.param_groups[0]['lr']:.3g}"
+                if lr_scheduler is not None
+                else ""
+            )
+            print(f"step {step + 1}: loss={li:.4f} ema={ema:.4f}{lr_note}")
 
         if use_val and (step + 1) % val_every == 0:
             val_loss = _compute_val_loss()

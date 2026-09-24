@@ -1,14 +1,5 @@
 #!/usr/bin/env python
-"""Compute the FILTERED marmoset group outputs as the QC-passing subset.
-
-"Filtered" = keep only cells whose QC-passing pooled trial count clears the fit
-floor, using the collaborator's per-trial `passes_our_acc_trial_QC` flag in
-ALLspecies_trials_FINAL.csv.gz. For marmosets this is a clean per-cell operation
-(no cell is partially QC'd — every cell is either fully kept or fully dropped),
-so no refitting is needed: we just subset the already-fitted per-cell table and
-re-run the exact test/plot functions.
-
-Empirically the only QC-excluded animal is Nathanial (all his trials fail QC).
+"""Subset fitted marmoset cells to those with >= MIN_POOLED QC-passing trials and rerun tests/plots.
 
 Usage:
     OUTDIR=group_outputs_ar_120k_anylen python scripts/filter_marmoset_qc.py

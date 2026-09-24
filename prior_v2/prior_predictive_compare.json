@@ -1,0 +1,174 @@
+[
+  {
+    "species": "human",
+    "granularity": "subject",
+    "real": {
+      "n_units": 111,
+      "acc_p10": 0.665,
+      "acc_median": 0.7939698492462312,
+      "acc_p90": 0.8894472361809045,
+      "frac_chance": 0.0,
+      "rt_mean": 1.98833747462159,
+      "rt_median": 1.5805,
+      "sess_mrt_p10": 1.06738,
+      "sess_mrt_median": 1.8179814070351759,
+      "sess_mrt_p90": 3.14394472361809
+    },
+    "sims": {
+      "v1_old": {
+        "model": "lapse_noleak_ar_human",
+        "n_sessions": 400,
+        "n_trials": 200,
+        "acc_p10": 0.6231155778894473,
+        "acc_median": 0.7286432160804021,
+        "acc_p90": 0.8190954773869347,
+        "acc_mean": 0.7228768844221105,
+        "frac_chance": 0.0675,
+        "rt_mean": 1.400879144668579,
+        "rt_median": 1.012516975402832,
+        "sess_mrt_p10": 0.8374539613723755,
+        "sess_mrt_median": 1.3124637603759766,
+        "sess_mrt_p90": 2.111530065536499,
+        "timeout_rate": 0.0,
+        "timeout_p90_per_session": 0.0,
+        "theta_median": {
+          "a0": 0.5171033143997192,
+          "v": 1.0314269065856934,
+          "B": 2.7528045177459717,
+          "tau": 0.49919021129608154,
+          "p_lapse": 0.045014046132564545,
+          "w_corr": -0.013147302903234959,
+          "w_err": -0.007560079917311668
+        },
+        "verdict": {
+          "real_median_inside_sim_p10_p90": true,
+          "sim_median_inside_real_p10_p90": true,
+          "chance_rate_ok": true,
+          "real_rt_median_inside_sim_sess_range": true,
+          "timeouts_ok": true,
+          "pass": true
+        }
+      },
+      "v2_new": {
+        "model": "lapse_noleak_ar_human_v2",
+        "n_sessions": 400,
+        "n_trials": 200,
+        "acc_p10": 0.6080402010050251,
+        "acc_median": 0.7587939698492462,
+        "acc_p90": 0.9195979899497487,
+        "acc_mean": 0.7580276381909548,
+        "frac_chance": 0.0925,
+        "rt_mean": 2.2002503871917725,
+        "rt_median": 1.4205513000488281,
+        "sess_mrt_p10": 0.856212317943573,
+        "sess_mrt_median": 1.8065340518951416,
+        "sess_mrt_p90": 4.133899688720703,
+        "timeout_rate": 0.000175,
+        "timeout_p90_per_session": 0.0,
+        "theta_median": {
+          "a0": 0.5012385845184326,
+          "v": 0.5640164017677307,
+          "B": 2.921186685562134,
+          "tau": 0.5447878837585449,
+          "p_lapse": 0.02602773904800415,
+          "w_corr": 0.04566975310444832,
+          "w_err": -0.09566059708595276
+        },
+        "verdict": {
+          "real_median_inside_sim_p10_p90": true,
+          "sim_median_inside_real_p10_p90": true,
+          "chance_rate_ok": true,
+          "real_rt_median_inside_sim_sess_range": true,
+          "timeouts_ok": true,
+          "pass": true
+        }
+      }
+    }
+  },
+  {
+    "species": "marmoset",
+    "granularity": "cell",
+    "real": {
+      "n_units": 287,
+      "acc_p10": 0.6034348428495251,
+      "acc_median": 0.802773497688752,
+      "acc_p90": 0.9611322509724336,
+      "frac_chance": 0.0975609756097561,
+      "rt_mean": 2.7173802788860053,
+      "rt_median": 2.2387377500000003,
+      "sess_mrt_p10": 2.146252816893028,
+      "sess_mrt_median": 2.8579054671291355,
+      "sess_mrt_p90": 3.7830730550536273
+    },
+    "sims": {
+      "v1_old": {
+        "model": "lapse_noleak_ar",
+        "n_sessions": 400,
+        "n_trials": 512,
+        "acc_p10": 0.5792563600782779,
+        "acc_median": 0.7191780821917808,
+        "acc_p90": 0.9277886497064579,
+        "acc_mean": 0.7397455968688845,
+        "frac_chance": 0.1725,
+        "rt_mean": 1.1988495588302612,
+        "rt_median": 0.8861504197120667,
+        "sess_mrt_p10": 0.6590127944946289,
+        "sess_mrt_median": 1.168027639389038,
+        "sess_mrt_p90": 1.721285343170166,
+        "timeout_rate": 4.8828125e-06,
+        "timeout_p90_per_session": 0.0,
+        "theta_median": {
+          "a0": 0.4913374185562134,
+          "v": 1.011234164237976,
+          "B": 2.6100263595581055,
+          "tau": 0.47928333282470703,
+          "p_lapse": 0.045669980347156525,
+          "w_corr": 0.014793593436479568,
+          "w_err": -0.008023564703762531
+        },
+        "verdict": {
+          "real_median_inside_sim_p10_p90": true,
+          "sim_median_inside_real_p10_p90": true,
+          "chance_rate_ok": true,
+          "real_rt_median_inside_sim_sess_range": false,
+          "timeouts_ok": true,
+          "pass": false
+        }
+      },
+      "v2_new": {
+        "model": "lapse_noleak_ar_v2",
+        "n_sessions": 400,
+        "n_trials": 512,
+        "acc_p10": 0.5909980430528375,
+        "acc_median": 0.761252446183953,
+        "acc_p90": 0.9412915851272016,
+        "acc_mean": 0.7625831702544033,
+        "frac_chance": 0.125,
+        "rt_mean": 2.9342410564422607,
+        "rt_median": 2.2024729251861572,
+        "sess_mrt_p10": 1.667262315750122,
+        "sess_mrt_median": 2.8146915435791016,
+        "sess_mrt_p90": 4.361083507537842,
+        "timeout_rate": 2.44140625e-05,
+        "timeout_p90_per_session": 0.0,
+        "theta_median": {
+          "a0": 0.5112752914428711,
+          "v": 0.2697142958641052,
+          "B": 3.794044017791748,
+          "tau": 0.7223621606826782,
+          "p_lapse": 0.06358738243579865,
+          "w_corr": 0.06583870947360992,
+          "w_err": 0.022938871756196022
+        },
+        "verdict": {
+          "real_median_inside_sim_p10_p90": true,
+          "sim_median_inside_real_p10_p90": true,
+          "chance_rate_ok": true,
+          "real_rt_median_inside_sim_sess_range": true,
+          "timeouts_ok": true,
+          "pass": true
+        }
+      }
+    }
+  }
+]

@@ -1,36 +1,13 @@
 """
-Fit the pretrained mixed-p_success NPE to every marmoset at every stage,
-run posterior predictive checks (default: only on the 70-30 stage), and run
-hypothesis tests across both genotype (Shank3 vs WT) and condition (stage).
+Fit the mixed-p_success NPE to every marmoset at every stage, run PPCs, and
+test genotype (Shank3 vs WT) and stage effects.
 
-Outputs (default OUTDIR=group_outputs_all_stages)
--------------------------------------------------
-  manifest.json
-  all_animals_all_stages.csv         # tidy: one row per (animal, stage)
-  per_stage_group_tests.csv          # Welch + Mann-Whitney per (parameter, stage)
-  cross_condition_tests.csv          # mixed-effects ANOVA per parameter
-  stage_x_group_lines.png            # mean ± SEM trajectory across stages
-  stage_x_group_violins.png          # violin per stage x group per parameter
-  per_stage/<stage>/
-      group_box_strip.png
-      group_pairgrid.png
-      per_animal_bars.png
-  animals/<animal>/<stage>/
-      posterior_combined.npy
-      summary.txt
-      ppc_combined.png               # only for stages in PPC_STAGES (default 70-30)
-
-Usage
------
-    python scripts/fit_all_marmosets_all_stages.py
+Usage:
     OUTDIR=foo N_POST=2000 PPC_STAGES=70-30 STAGES=100-0,90-10,80-20,70-30,60-40,randomProb \
         python scripts/fit_all_marmosets_all_stages.py
 
-Engaged-sessions-only refit: point ENGAGEMENT_CSV at the per-session engagement
-labels and every cell pools only its engaged sessions. TEST_STAGES holds a stage
-out of the group-level stats without dropping it from the fits — used for 60-40,
-where a flat 62% accuracy cutoff is miscalibrated against the ~60% task ceiling.
-See submit_fit_marmosets_engaged.sh.
+ENGAGEMENT_CSV restricts each cell to engaged sessions; TEST_STAGES limits the
+group-level stats to a subset of the fit stages.
 """
 from __future__ import annotations
 
@@ -47,6 +24,10 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from scipy import stats
+
+from sbi_for_diffusion_models.provenance import (
+    assert_cohort, cohort_counts, file_provenance, parse_expect_groups,
+)
 
 torch.distributions.Distribution.set_default_validate_args(False)
 
@@ -79,9 +60,7 @@ STAGE_P_SUCCESS = {
 STAGES_ENV  = os.environ.get("STAGES", ",".join(ALL_STAGES))
 STAGES      = [s.strip() for s in STAGES_ENV.split(",") if s.strip()]
 PPC_STAGES  = [s.strip() for s in os.environ.get("PPC_STAGES", "70-30").split(",") if s.strip()]
-# Stages fed to the group-level tests/figures. Defaults to every fit stage; set
-# this to hold a stage out of the group stats while still fitting it (e.g. 60-40,
-# where a flat accuracy cutoff is miscalibrated against the ~60% task ceiling).
+# Stages used for group-level tests/figures (defaults to all fit stages).
 TEST_STAGES = [s.strip() for s in
                os.environ.get("TEST_STAGES", ",".join(STAGES)).split(",") if s.strip()]
 N_POST      = int(os.environ.get("N_POST", "5000"))
@@ -94,24 +73,20 @@ DATA_PATH   = os.environ.get(
     "DATA_PATH", "/projectnb/ssmsvi/rsenne/data_marmoset/marmoset_data.csv.gz"
 )
 ANIMALS_FILTER = os.environ.get("ANIMALS", "").strip()
-# Per-session trial gate applied in the loader (default 64 = original behavior).
-# Set MIN_TRIALS=1 to use sessions of any length (pooling all sessions per cell).
+# Expected animals per group in the data file; EXPECT_GROUPS="" skips the check.
+EXPECT_GROUPS_RAW = os.environ.get("EXPECT_GROUPS", "WT=34,Shank3=15")
+# Minimum trials per session.
 MIN_TRIALS = int(os.environ.get("MIN_TRIALS", "64"))
-# Minimum POOLED trials for a cell to be fit at all (default 0 = no pooled floor,
-# which reproduces the original run since every included session already had >=64).
+# Minimum pooled trials per (animal, stage) cell.
 MIN_POOLED = int(os.environ.get("MIN_POOLED", "0"))
-# Optional per-session engagement labels. When set, only sessions with
-# engaged == True are pooled into each cell's observation (engaged-only refit).
+# Optional per-session engagement labels; only engaged sessions are pooled.
 ENGAGEMENT_CSV = os.environ.get("ENGAGEMENT_CSV", "").strip()
 
 
 def load_engaged_sessions(csv_path: str) -> dict[tuple[str, str], set[str]]:
     """Map (animal, stage) -> set of engaged `session_datetime` keys.
 
-    Expects the collaborator's marmoset_session_engagement.csv schema: one row per
-    session with `name`, `stage`, `session_datetime`, `engaged`. The `group` column
-    there is ignored — genotype always comes from the trial-level data so the
-    engaged and all-sessions runs share identical group labels.
+    Needs columns `name`, `stage`, `session_datetime`, `engaged`.
     """
     e = pd.read_csv(csv_path)
     missing = {"name", "stage", "session_datetime", "engaged"} - set(e.columns)
@@ -139,7 +114,6 @@ def _default_model_file(model_name: str, cfg) -> str:
     return f"npe_{model_name}_mixed_{values}.pt"
 
 
-# Resolved per-run from MODEL_NAME and the loaded checkpoint.
 _, _, PARAM_NAMES_TUPLE, _MODEL_TAG, AUTOREGRESSIVE = select_model(MODEL_NAME)
 PARAM_NAMES = list(PARAM_NAMES_TUPLE)
 MODEL_FILE  = os.environ.get("MODEL_FILE", _default_model_file(MODEL_NAME, cfg))
@@ -161,8 +135,7 @@ def simulate_from_posterior(posterior_samples: np.ndarray, n_ppc: int,
                             T: int, P: int, p_success: float,
                             *, simulate_batch_fn, autoregressive: bool,
                             device: str = "cpu") -> dict:
-    """One PPC draw per posterior sample. For AR, simulate trials sequentially
-    via simulate_training_sessions_ar; otherwise iid trials with random pulses."""
+    """Simulate one PPC session per posterior draw."""
     dev = torch.device(device)
     replace = len(posterior_samples) < n_ppc
     idx = np.random.choice(len(posterior_samples), size=n_ppc, replace=replace)
@@ -175,7 +148,6 @@ def simulate_from_posterior(posterior_samples: np.ndarray, n_ppc: int,
     all_prev_choice, all_prev_outcome = [], []
 
     if autoregressive:
-        # batch all n_ppc posterior samples through one AR session simulator call
         _, x_flat = simulate_training_sessions_ar(
             prior_theta=None,
             num_sessions=n_ppc,
@@ -276,8 +248,6 @@ def _extract_real(x_flat: torch.Tensor, P: int, autoregressive: bool = False) ->
 
 
 def plot_ppc(real: dict, sim: dict, label: str, outpath: str, n_ppc: int):
-    # Shared 6-panel PPC (RT dist, RT CDF, accuracy, side pref, psychometric,
-    # AR structure). ar=AUTOREGRESSIVE gates the win-stay/lose-shift panel.
     return plot_ppc_panels(real, sim, label=label, outpath=outpath,
                            t_max=float(T_MAX), ar=AUTOREGRESSIVE, n_ppc=n_ppc)
 
@@ -418,17 +388,8 @@ def per_stage_group_tests(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def cross_condition_mixed_anova(df: pd.DataFrame) -> pd.DataFrame:
-    """Cluster-robust 2-way ANOVA per parameter.
-
-    Model: y ~ C(group) * C(stage), OLS with cluster-robust SE clustered on
-    animal (CR1 / sandwich). Equivalent in interpretation to a 2-way mixed
-    ANOVA with animal as the repeated-measures factor, but doesn't require
-    estimating a random-effects variance component — so it handles params
-    where MixedLM's MLE lands near the boundary (which previously produced
-    NaNs / singular-matrix errors on v, p_lapse, w_err).
-
-    Reports Wald p-values for the group, stage, and group x stage terms.
-    """
+    """Per parameter: OLS y ~ C(group) * C(stage) with SEs clustered on animal;
+    Wald p-values for group, stage and interaction."""
     import statsmodels.formula.api as smf
 
     rows = []
@@ -659,10 +620,24 @@ def main() -> None:
 
     os.makedirs(OUTDIR, exist_ok=True)
 
+    prov = file_provenance(DATA_PATH, role="trials_csv")
+    print("Input file provenance:")
+    for k in ("path_resolved", "size_bytes", "mtime_iso", "sha256"):
+        print(f"  {k:14s} {prov[k]}")
+
     df_all = pd.read_csv(
         DATA_PATH, compression="infer",
         dtype={"flashes_left": str, "flashes_right": str},
+        low_memory=False,
     )
+
+    # Multi-species files: keep marmoset rows only.
+    if "specie" in df_all.columns:
+        n_before = len(df_all)
+        df_all = df_all[df_all["specie"] == "Marmoset"]
+        print(f"  specie == 'Marmoset': {len(df_all)} of {n_before} rows")
+        if df_all.empty:
+            raise SystemExit(f"{DATA_PATH} has a `specie` column but no Marmoset rows")
 
     df_filt = df_all[df_all["stage"].isin(STAGES)]
     if ANIMALS_FILTER:
@@ -678,11 +653,22 @@ def main() -> None:
     print(f"Found {len(roster)} (animal, stage) cells across "
           f"{roster['name'].nunique()} animals and {roster['stage'].nunique()} stages.")
 
+    # Cohort check is on the whole file, before stage/animal filtering.
+    file_counts = cohort_counts(
+        df_all[["name", "group"]].drop_duplicates()["group"])
+    expected = parse_expect_groups(EXPECT_GROUPS_RAW)
+    print(f"Animals per group in file: {file_counts}")
+    assert_cohort(file_counts, expected, what="marmoset cohort")
+    print(f"  cohort check: {'PASS' if expected else 'SKIPPED (no expectation)'}"
+          f" against {expected}")
+    fit_counts = cohort_counts(
+        roster[["name", "group"]].drop_duplicates()["group"])
+    print(f"  of those, present at stages {STAGES}: {fit_counts}")
+
     engaged_map: dict[tuple[str, str], set[str]] | None = None
     if ENGAGEMENT_CSV:
         engaged_map = load_engaged_sessions(ENGAGEMENT_CSV)
-        # Every (animal, stage) cell we intend to fit must be covered by the labels,
-        # otherwise a cell with no label rows would silently fit on all sessions.
+        # Every cell to be fit must have engagement label rows.
         lab = pd.read_csv(ENGAGEMENT_CSV, usecols=["name", "stage"])
         labelled = set(zip(lab["name"].astype(str), lab["stage"].astype(str)))
         wanted = {(str(r["name"]), str(r["stage"])) for _, r in roster.iterrows()}
@@ -756,8 +742,6 @@ def main() -> None:
     df_means.to_csv(means_csv, index=False)
     print(f"\nSaved per-(animal,stage) means: {means_csv}")
 
-    # Group-level stats run on TEST_STAGES only; every fit stage stays in the
-    # per-cell CSV above so a held-out stage can still be inspected by hand.
     held_out = [s for s in STAGES if s not in TEST_STAGES]
     if held_out:
         print(f"Holding {held_out} out of the group-level tests and figures "
@@ -805,6 +789,8 @@ def main() -> None:
         min_trials_per_session=MIN_TRIALS, min_pooled_trials=MIN_POOLED,
         model_dir=MODEL_DIR, model_file=MODEL_FILE, model_name=MODEL_NAME,
         data_path=DATA_PATH,
+        data_provenance=prov,
+        expect_groups=EXPECT_GROUPS_RAW or None,
         engagement_csv=(ENGAGEMENT_CSV or None),
         engaged_only=bool(ENGAGEMENT_CSV),
         n_cells_fit=len(results),

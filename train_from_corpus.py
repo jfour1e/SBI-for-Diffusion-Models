@@ -1,9 +1,5 @@
 #!/usr/bin/env python
-"""Train NPE from a pre-simulated corpus on disk.
-
-Reads `corpus/<MODEL_NAME>/chunk_*.pt` for training and `val_*.pt` (optional)
-for validation. Architecture and routing match `train_mixed_npe.py`; only the
-data path is different.
+"""Train NPE from a pre-simulated corpus (`corpus/<MODEL_NAME>/chunk_*.pt`, `val_*.pt`).
 
 Env vars:
   MODEL_NAME           required, must match what produced the corpus
@@ -14,6 +10,13 @@ Env vars:
   MODEL_DIR            output dir for the trained checkpoint
   CORPUS_ROOT          dir where `MODEL_NAME/` subdir lives (default ./corpus)
   RESUME_FROM          optional path to a previous checkpoint
+
+Learning-rate schedule (read by run_config at import):
+  NPE_LR               peak / constant learning rate (default 3e-4)
+  NPE_LR_SCHEDULE      "constant" (default) or "cosine"
+  NPE_LR_WARMUP_STEPS  linear warmup 0 -> NPE_LR over this many steps (default 0)
+  NPE_LR_MIN           cosine floor (default 0.0)
+  NPE_LR_COSINE_STEPS  step at which the floor is reached; 0 -> NPE_NUM_STEPS
 """
 from __future__ import annotations
 
@@ -84,6 +87,12 @@ def main():
     print(f"Steps:            {cfg.NPE_NUM_STEPS} (val patience={cfg.NPE_VAL_PATIENCE})")
     print(f"Sessions/step:    {cfg.NPE_SESSIONS_PER_STEP}")
     print(f"LR:               {cfg.NPE_LR}")
+    print(
+        f"LR schedule:      {cfg.NPE_LR_SCHEDULE}"
+        f" (warmup={cfg.NPE_LR_WARMUP_STEPS},"
+        f" min={cfg.NPE_LR_MIN},"
+        f" cosine_steps={cfg.NPE_LR_COSINE_STEPS or cfg.NPE_NUM_STEPS})"
+    )
     print(f"Checkpoint every: {CHECKPOINT_EVERY} steps -> {latest_path}")
     print(f"Final path:       {final_path}")
     print(f"Corpus dir:       {cdir}")

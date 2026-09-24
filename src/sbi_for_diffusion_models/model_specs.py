@@ -1,9 +1,4 @@
-"""Centralized model registry for the RT-choice family.
-
-One place to map a MODEL_NAME string -> (simulator, prior, param_names, ar).
-All training/inference/analysis scripts should `select_model(MODEL_NAME)` here
-so that adding a variant only touches this file.
-"""
+"""Model registry: MODEL_NAME -> (simulator, prior, param_names, ar)."""
 from __future__ import annotations
 
 from typing import Callable, Tuple
@@ -19,6 +14,12 @@ from .priors import (
     build_prior_theta_lapse_noleak_ar,
     build_prior_theta_lapse_noleak_mouse,
     build_prior_theta_lapse_noleak_ar_mouse,
+    build_prior_theta_lapse_noleak_ar_v2_marmoset,
+    build_prior_theta_lapse_noleak_ar_v2_human,
+    build_prior_theta_lapse_noleak_v2_marmoset,
+    build_prior_theta_lapse_noleak_v2_human,
+    build_prior_theta_lapse_noleak_ar_v2_mouse,
+    build_prior_theta_lapse_noleak_v2_mouse,
 )
 from .models.rt_choice_model import (
     simulate_rt_choice_batch,
@@ -86,30 +87,20 @@ _MODEL_SPECS: dict[str, tuple[Callable, Callable, Tuple[str, ...], bool]] = {
         ("a0", "v", "B", "tau", "p_lapse", "w_corr", "w_err"),
         True,
     ),
-    # Same architecture and prior as lapse_noleak_ar, but uses the human task's
-    # independent-Bernoulli pulse generator and the coin-flip cascade for
-    # per-trial p_R. Task-specific overrides (T=200, generators) are looked up
-    # via `simulation_overrides_for(model_name)` below.
+    # human task overrides come from `simulation_overrides_for`
     "lapse_noleak_ar_human": (
         simulate_rt_choice_batch_lapse_noleak_ar,
         build_prior_theta_lapse_noleak_ar,
         ("a0", "v", "B", "tau", "p_lapse", "w_corr", "w_err"),
         True,
     ),
-    # Non-AR human counterpart of lapse_noleak_ar_human: same human task
-    # (independent-Bernoulli pulses, coin-flip cascade p_R, T=200) but no
-    # history term. Enables the human AR-vs-non-AR model comparison.
     "lapse_noleak_human": (
         simulate_rt_choice_batch_lapse_noleak,
         build_prior_theta_lapse_noleak,
         ("a0", "v", "B", "tau", "p_lapse"),
         False,
     ),
-    # Mouse task variants. Same simulators as the marmoset no-leak lapse models
-    # (exclusive XOR pulses, the default generate_pulses_torch), but with
-    # mouse-retuned priors. The task timescale (PULSE_INTERVAL=0.1, T_MAX=5 ->
-    # P=50) and P_SUCCESS_TRAIN_VALUES=(1.0,0.9,0.8) come from SPECIES=mouse in
-    # run_config, which must be set in the environment at train AND fit time.
+    # mouse: timescale comes from SPECIES=mouse in run_config
     "lapse_noleak_mouse": (
         simulate_rt_choice_batch_lapse_noleak,
         build_prior_theta_lapse_noleak_mouse,
@@ -122,26 +113,71 @@ _MODEL_SPECS: dict[str, tuple[Callable, Callable, Tuple[str, ...], bool]] = {
         ("a0", "v", "B", "tau", "p_lapse", "w_corr", "w_err"),
         True,
     ),
+    # ---- prior version v2 (priors.PRIOR_SPEC_V2); same simulators as above ----
+    "lapse_noleak_ar_v2": (
+        simulate_rt_choice_batch_lapse_noleak_ar,
+        build_prior_theta_lapse_noleak_ar_v2_marmoset,
+        ("a0", "v", "B", "tau", "p_lapse", "w_corr", "w_err"),
+        True,
+    ),
+    "lapse_noleak_ar_human_v2": (
+        simulate_rt_choice_batch_lapse_noleak_ar,
+        build_prior_theta_lapse_noleak_ar_v2_human,
+        ("a0", "v", "B", "tau", "p_lapse", "w_corr", "w_err"),
+        True,
+    ),
+    "lapse_noleak_v2": (
+        simulate_rt_choice_batch_lapse_noleak,
+        build_prior_theta_lapse_noleak_v2_marmoset,
+        ("a0", "v", "B", "tau", "p_lapse"),
+        False,
+    ),
+    "lapse_noleak_human_v2": (
+        simulate_rt_choice_batch_lapse_noleak,
+        build_prior_theta_lapse_noleak_v2_human,
+        ("a0", "v", "B", "tau", "p_lapse"),
+        False,
+    ),
+    "lapse_noleak_ar_mouse_v2": (
+        simulate_rt_choice_batch_lapse_noleak_ar,
+        build_prior_theta_lapse_noleak_ar_v2_mouse,
+        ("a0", "v", "B", "tau", "p_lapse", "w_corr", "w_err"),
+        True,
+    ),
+    "lapse_noleak_mouse_v2": (
+        simulate_rt_choice_batch_lapse_noleak,
+        build_prior_theta_lapse_noleak_v2_mouse,
+        ("a0", "v", "B", "tau", "p_lapse"),
+        False,
+    ),
 }
+
+PRIOR_VERSION_OF: dict[str, str] = {
+    name: ("v2" if name.endswith("_v2") else "v1") for name in _MODEL_SPECS
+}
+
+
+def prior_version_of(model_name: str) -> str:
+    """"v1" or "v2" -- which prior generation `model_name` was built with."""
+    if model_name not in _MODEL_SPECS:
+        raise ValueError(f"Unknown MODEL_NAME={model_name!r}")
+    return PRIOR_VERSION_OF[model_name]
 
 MODEL_NAMES = tuple(_MODEL_SPECS.keys())
 
 
-# Task-specific simulation overrides keyed by model_name. Only entries that
-# differ from the defaults are listed; missing keys fall back to the marmoset
-# defaults (NUM_TRIALS_OBS from RunConfig, generate_pulses_torch, no per-trial
-# p_R sampler).
+# Task-specific simulation overrides; unlisted models use the defaults.
+_HUMAN_TASK_OVERRIDES = dict(
+    num_trials_per_session=200,
+    pulse_generator_fn=generate_pulses_human_torch,
+    p_success_per_trial_fn=sample_p_success_human_cascade,
+)
+
 _SIMULATION_OVERRIDES: dict[str, dict] = {
-    "lapse_noleak_ar_human": {
-        "num_trials_per_session": 200,        # humans do one ~200-trial session
-        "pulse_generator_fn": generate_pulses_human_torch,
-        "p_success_per_trial_fn": sample_p_success_human_cascade,
-    },
-    "lapse_noleak_human": {
-        "num_trials_per_session": 200,
-        "pulse_generator_fn": generate_pulses_human_torch,
-        "p_success_per_trial_fn": sample_p_success_human_cascade,
-    },
+    "lapse_noleak_ar_human": dict(_HUMAN_TASK_OVERRIDES),
+    "lapse_noleak_human": dict(_HUMAN_TASK_OVERRIDES),
+    "lapse_noleak_ar_human_v2": dict(_HUMAN_TASK_OVERRIDES),
+    "lapse_noleak_human_v2": dict(_HUMAN_TASK_OVERRIDES),
 }
 
 

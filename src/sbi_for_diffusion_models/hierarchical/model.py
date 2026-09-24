@@ -1,32 +1,11 @@
-"""Stage-2 NumPyro models.
-
-`two_level_model` — humans: one session per subject, so the stage-1 unit IS the subject.
-`three_level_model` — marmosets/mice: sessions nest inside animals nest inside groups, with
-stage as a fixed effect and engagement as a session-level covariate (Task 5 of
-HIERARCHICAL_PLAN.md).
-
-The key structural point, derived in the plan: because each unit's implied likelihood is
-Gaussian in `z` and the level above it is Gaussian too, the per-session latent marginalises
-out analytically. So there are NO per-session latent VECTORS here — the observation is the
-stage-1 summary `m_tilde` with known covariance `S_tilde`, and
+"""Stage-2 NumPyro models over stage-1 Gaussian summaries (m_tilde, S_tilde).
 
     two-level:    m_tilde_j ~ MVN( mu_group[g(j)]  , S_tilde_j + u_j * Sigma_between[g(j)] )
     three-level:  m_tilde_i ~ MVN( eta_i           , S_tilde_i + u_i * Sigma_within[g(i)]  )
 
-with `eta_i = mu_animal[a(i)] + beta_stage[s(i)] + beta_gxs[g(i),s(i)] + beta_cov . x_i`.
-That is an ordinary Gaussian measurement-error (random-effects meta-analysis) model. The
-only per-unit latent is the SCALAR Student-t mixing weight `u`, which is what keeps the
-marginalisation intact while still giving a robust population.
-
-Naming: the between-unit scale sites are `sigma_between` (animal-to-animal) and
-`sigma_within` (session-to-session within an animal). They were called `tau` until Task 5;
-that collided with the model PARAMETER named `tau` (non-decision time), which made
-`variability_contrasts.csv` read `param=tau, quantity=log_tau_ratio`. Renamed for both
-models at once so the two stay consistent. The model is mathematically unchanged.
-
-Hyperpriors are weakly informative and expressed relative to the NPE prior scale `sigma0`,
-which is the only sensible reference: it is the scale on which these parameters were
-defined. `KAPPA` and `SIGMA_LOG_SD` are the knobs a prior-sensitivity analysis should vary.
+with `eta_i = mu_animal[a(i)] + beta_stage[s(i)] + beta_gxs[g(i),s(i)] + beta_cov . x_i`
+and `u` an optional scalar Student-t mixing weight. Hyperprior scales are relative to the
+NPE prior scale `sigma0`.
 """
 from __future__ import annotations
 
@@ -37,26 +16,20 @@ import numpy as np
 import numpyro
 import numpyro.distributions as dist
 
-# Group means: centred on the NPE prior mean, KAPPA times wider than the NPE prior. Wide
-# enough not to constrain the group mean, centred so the scale is sane.
+# Group means: N(mu0, KAPPA * sigma0).
 KAPPA = 3.0
 # Between-unit SD: log-normal with median SIGMA_MEDIAN_FRAC * sigma0.
 SIGMA_MEDIAN_FRAC = 0.5
 SIGMA_LOG_SD = 0.5
 # Fixed effects (stage, group x stage, covariates): N(0, BETA_SCALE_FRAC * sigma0).
 BETA_SCALE_FRAC = 0.5
-# LKJ concentration on the between-unit correlation matrix. 2.0 mildly favours less
-# correlation than uniform, which regularises the low-n groups.
+# LKJ concentration on the between-unit correlation matrix.
 LKJ_CONCENTRATION = 2.0
 
 CORR_STRUCTURES = ("lkj", "diag")
 POP_DISTS = ("normal", "student_t")
 
-# Prior on the population degrees of freedom when pop_dist="student_t". Mean 20, so the
-# Normal limit is well inside the prior's support and the data decide how heavy the tails
-# need to be. `nu` is SHARED across groups: with 10 PMS subjects (or 15 Shank3 animals) a
-# group-specific nu is hopeless, whereas one nu pooled over every unit is comfortably
-# estimable.
+# Gamma prior on the Student-t degrees of freedom `nu` (shared across groups).
 NU_PRIOR_SHAPE = 2.0
 NU_PRIOR_RATE = 0.1
 
@@ -66,17 +39,7 @@ NU_PRIOR_RATE = 0.1
 
 @lru_cache(maxsize=16)
 def sum_to_zero_basis(n: int) -> np.ndarray:
-    """(n, n-1) matrix with orthonormal columns spanning {x : sum(x) = 0}.
-
-    Used to impose the identifiability constraints on `beta_stage` and `beta_gxs` by
-    CONSTRUCTION rather than by a soft penalty or by post-hoc centring. `B @ raw` sums to
-    zero exactly for any `raw`, so the sampler never explores the redundant direction and
-    the group main effect (which lives in `mu_group`) cannot be confounded with it.
-
-    Columns are the first n-1 left singular vectors of the centring matrix
-    `I - 11'/n`, whose non-zero singular values are all exactly 1 — so the basis is
-    orthonormal and `raw ~ N(0, s)` gives every contrast the same prior scale.
-    """
+    """(n, n-1) matrix with orthonormal columns spanning {x : sum(x) = 0}."""
     if n < 2:
         raise ValueError(f"sum-to-zero basis needs n >= 2, got {n}")
     C = np.eye(n) - np.ones((n, n)) / n
@@ -88,13 +51,7 @@ def sum_to_zero_basis(n: int) -> np.ndarray:
 
 
 def _corr_cholesky(name: str, D: int, corr: str, lkj_concentration: float):
-    """Cholesky factor of a correlation matrix, SHARED across groups.
-
-    Sharing is deliberate: 15 Shank3 animals cannot identify their own 7x7 correlation
-    matrix, and letting them try produces a wildly uncertain Sigma that then contaminates
-    the variability contrast. Group-specific SCALES with a shared correlation is the
-    estimable version of "is this group more variable".
-    """
+    """Cholesky factor of a correlation matrix shared across groups (identity if diag)."""
     if corr == "lkj":
         return numpyro.sample(name, dist.LKJCholesky(D, concentration=lkj_concentration))
     return jnp.eye(D)
@@ -108,13 +65,7 @@ def _scaled_cov(sigma, L_corr):
 
 def _student_t_weights(n_units: int, plate: str, *, nu_site: str = "nu",
                        u_site: str = "u"):
-    """Scalar mixing weights `u ~ InvGamma(nu/2, nu/2)`, giving an exact multivariate t.
-
-    This particular parameterisation is chosen because it PRESERVES the analytic
-    marginalisation: `MVN(mu, u * Sigma)` mixed over `u` is a multivariate t, and the
-    observation stays `MVN(mu, S + u * Sigma)`. Cost is one scalar per unit rather than D,
-    and the per-unit `u` doubles as an outlier diagnostic.
-    """
+    """Per-unit scalar mixing weights `u ~ InvGamma(nu/2, nu/2)`."""
     nu = numpyro.sample(nu_site, dist.Gamma(NU_PRIOR_SHAPE, NU_PRIOR_RATE))
     with numpyro.plate(plate, n_units):
         u = numpyro.sample(u_site, dist.InverseGamma(nu / 2.0, nu / 2.0))
@@ -122,7 +73,7 @@ def _student_t_weights(n_units: int, plate: str, *, nu_site: str = "nu",
 
 
 def _t_sd_factor(nu):
-    """sqrt(nu/(nu-2)): the factor from a t's SCALE to its actual SD (finite for nu > 2)."""
+    """sqrt(nu/(nu-2)): t scale -> SD."""
     return jnp.sqrt(jnp.clip(nu / jnp.clip(nu - 2.0, 1e-6), 1.0, 1e6))
 
 
@@ -146,34 +97,14 @@ def two_level_model(
 ):
     """Two-level hierarchical model over stage-1 summaries (humans).
 
-    Parameters
-    ----------
-    m_obs : (N, D) or None
-        Stage-1 `m_tilde` per unit. Pass None to sample from the prior predictive, which is
-        how the SBC simulator generates data — that guarantees the simulator and the model
-        cannot disagree.
-    S_obs : (N, D, D)
-        Stage-1 `S_tilde` per unit. KNOWN, not estimated: this is the measurement error.
-    group_idx : (N,) int
-        Group index per unit, into `0..n_groups-1`.
-    prior_loc, prior_scale : (D,)
-        The NPE prior in unconstrained space (mu0, sigma0). Read from the model spec.
-    corr : "lkj" | "diag"
-        Structure of the between-unit correlation. "lkj" shares ONE correlation matrix
-        across groups (group-specific scales), which keeps it estimable when a group is
-        small; "diag" forces independence across dimensions.
-    pop_dist : "normal" | "student_t"
-        Population distribution across units. "student_t" is the ROBUST option and exists
-        because a small number of units get genuine boundary fits from NPE (drift or
-        non-decision time pinned at zero for a subject who plausibly disengaged). Under a
-        Normal population one such unit in a 10-subject group inflates that group's
-        `sigma_between` several-fold, manufacturing a "greater variability" result out of
-        one bad fit.
-
-        Note `Sigma_between` is then the t's SCALE, whose implied variance is
-        `nu/(nu-2)` times larger; `sigma_between_sd` reports the actual SD. Because `nu` is
-        shared, BETWEEN-GROUP contrasts of log sigma are identical either way — the factor
-        cancels.
+    Args:
+        m_obs: (N, D) stage-1 means, or None to sample from the prior predictive.
+        S_obs: (N, D, D) stage-1 covariances (fixed).
+        group_idx: (N,) group index per unit.
+        prior_loc, prior_scale: (D,) NPE prior in unconstrained space.
+        corr: "lkj" (shared correlation) or "diag".
+        pop_dist: "normal" or "student_t". Under student_t, `sigma_between` is the t
+            scale and `sigma_between_sd` the implied SD.
 
     Sampled sites: mu_group (n_groups, D), log_sigma_between (n_groups, D), L_corr (D, D)
         if lkj, plus nu () and u (N,) if student_t.
@@ -259,46 +190,19 @@ def three_level_model(
         Sigma_within[g]  = diag(sigma_within[g])  Omega_w diag(sigma_within[g])
         Sigma_between[g] = diag(sigma_between[g]) Omega_b diag(sigma_between[g])
 
-    Design choices that are NOT optional (see HIERARCHICAL_PLAN.md, "Stage 2"):
+    `beta_gxs[reference_group] == 0`; `beta_stage` and the non-reference `beta_gxs` are
+    sum-to-zero over stages via `sum_to_zero_basis`. `mu_animal` and the fixed effects are
+    non-centred.
 
-    * **`sigma_within` AND `sigma_between` are indexed by group.** That is what makes the
-      "is the affected group more variable" claim estimable, at both levels. The
-      session-level one has no analogue in the frequentist analysis.
-    * **`Omega_w` and `Omega_b` are each shared across groups.** 15 Shank3 animals cannot
-      identify their own 7x7 correlation matrix.
-    * **Identifiability.** The group MAIN effect lives in `mu_group`. The interaction is
-      treatment-coded — `beta_gxs[reference_group, s] == 0` for every `s` — and
-      sum-to-zero over stages within each non-reference group. `beta_stage` is sum-to-zero
-      over stages. Both constraints are imposed by construction through an orthonormal
-      sum-to-zero basis, so the redundant directions do not exist in the sampled space at
-      all. Without both, the group main effect and the interaction are confounded.
-    * **Non-centred parameterisation for `mu_animal`** (and for the fixed effects), because
-      when `sigma_between` is small the centred form is a funnel and NUTS diverges. This is
-      the first thing to check if divergences appear — raising `target_accept` treats the
-      symptom.
-    * **No per-session latent vector.** `z_i` marginalises out analytically; the only
-      per-session latent is the scalar Student-t weight `u_i`.
-
-    Parameters
-    ----------
-    m_obs : (N, D) or None
-        `None` samples from the prior predictive (used by SBC, so the simulator and the
-        model are literally the same code).
-    S_obs : (N, D, D)
-        Known per-session measurement covariance from stage 1.
-    animal_idx : (N,) int      session -> animal
-    animal_group_idx : (A,) int  animal -> group
-    stage_idx : (N,) int       session -> stage
-    covariates : (N, K) float or None
-        Session-level covariates, e.g. engagement as a 0/1 indicator. `beta_cov` has shape
-        (K, D). Engagement is a COVARIATE rather than a filter on purpose: no session is
-        deleted over an accuracy bar that is miscalibrated at 60-40.
-    reference_group : int
-        Index of the group whose interaction terms are pinned to zero.
-    animal_dist : "normal" | "student_t"
-        Distribution of animals around their group mean. Normal by default; the t variant
-        is exposed because Task 3 showed a Normal POPULATION fabricates variability
-        findings at the level where the outliers live.
+    Args:
+        m_obs: (N, D) or None (prior predictive).
+        S_obs: (N, D, D) per-session stage-1 covariance.
+        animal_idx: (N,) session -> animal.
+        animal_group_idx: (A,) animal -> group.
+        stage_idx: (N,) session -> stage.
+        covariates: (N, K) session covariates or None; `beta_cov` is (K, D).
+        reference_group: group whose interaction terms are zero.
+        animal_dist: "normal" or "student_t" for animals around the group mean.
 
     Sampled sites: mu_group, log_sigma_between, log_sigma_within, L_corr_between,
         L_corr_within, eta_animal, beta_stage_raw, beta_gxs_raw, beta_cov_raw, nu, u

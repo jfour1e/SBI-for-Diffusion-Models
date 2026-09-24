@@ -15,83 +15,11 @@ from .rt_choice_model import (
     _ou_transition_params,
     _insert_zero_lam,
     apply_ar_bias_to_a0,
+    _run_fine_ou_loop,
 )
 
-
-def _run_fine_ou_loop_lapse(
-    a0_frac: Tensor,
-    lam: Tensor,
-    v: Tensor,
-    B: Tensor,
-    tau: Tensor,
-    s: Tensor,
-    *,
-    mu_sensory: float,
-    dt_internal: float,
-    pulse_interval: float,
-    T_MAX: float,
-) -> Tuple[Tensor, Tensor, Tensor]:
-    device = a0_frac.device
-    dtype = a0_frac.dtype
-    N = a0_frac.shape[0]
-
-    delta = float(pulse_interval)
-    dt0 = float(dt_internal)
-
-    steps_per_pulse = max(1, int(round(delta / dt0)))
-    dt = delta / steps_per_pulse
-
-    P_max = s.shape[1]
-
-    max_dec_time = (float(T_MAX) - tau).clamp_min(0.0)
-    step_limit = torch.floor(max_dec_time / dt).to(torch.int64)
-    max_steps = int(step_limit.max().item()) if N > 0 else 0
-
-    decay, noise_std = _ou_transition_params(lam, dt, float(mu_sensory))
-
-    a = a0_frac * B
-    hit = torch.zeros((N,), dtype=torch.bool, device=device)
-    choice = torch.zeros((N,), dtype=torch.int64, device=device)
-    decision_time = torch.zeros((N,), dtype=dtype, device=device)
-
-    for step in range(max_steps + 1):
-        active = (~hit) & (step < step_limit)
-        if not torch.any(active):
-            break
-
-        # Pulse k fires at t = (k+1)*delta, matching mask_unperceived_pulses.
-        if step > 0 and step % steps_per_pulse == 0:
-            k = step // steps_per_pulse - 1
-            if k < P_max:
-                a = torch.where(active, a + v * s[:, k], a)
-
-                hit_upper = active & (a >= B)
-                hit_lower = active & (a <= 0.0)
-                newly_hit = hit_upper | hit_lower
-                if torch.any(newly_hit):
-                    hit[newly_hit] = True
-                    choice[hit_upper] = 1
-                    choice[hit_lower] = 0
-                    decision_time[newly_hit] = step * dt
-
-        active = (~hit) & (step < step_limit)
-        if not torch.any(active):
-            continue
-
-        # OU restores toward B/2, not 0.
-        eps = torch.randn((N,), device=device, dtype=dtype)
-        a = torch.where(active, a * decay + (B / 2.0) * (1.0 - decay) + noise_std * eps, a)
-
-        hit_upper = active & (a >= B)
-        hit_lower = active & (a <= 0.0)
-        newly_hit = hit_upper | hit_lower
-        if torch.any(newly_hit):
-            hit[newly_hit] = True
-            choice[hit_upper] = 1
-            choice[hit_lower] = 0
-            decision_time[newly_hit] = (step + 1) * dt
-
-    return hit, choice, decision_time
+# Lapses route whole trials past the accumulator; the accumulator itself is shared.
+_run_fine_ou_loop_lapse = _run_fine_ou_loop
 
 
 def _sample_lapse_observations(

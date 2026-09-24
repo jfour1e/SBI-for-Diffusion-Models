@@ -1,24 +1,7 @@
 #!/usr/bin/env python
 """Convert per-subject *_OGformat.csv exports into the ALLspecies combined schema.
 
-The human NPE fit pipeline (scripts/fit_all_humans.py -> load_human_sessions)
-reads the wide combined CSV, keyed by:
-    specie, name, group, stage_cat, outcome, rt, choice, correct_side,
-    flashes_left, flashes_right, trial
-
-New subjects sometimes arrive only in the raw "OGformat" per-subject export
-(username, subID, choice[0/1], reactiontime, reward, flashes_*, correct_side[0/1],
-probflash*). This script maps one or more OGformat files into combined rows so
-they can be dropped straight into the existing loader.
-
-Mapping decisions (mirroring the existing combined data):
-  * name      = username (the combined CSV keys humans by the hash, not GEO ID)
-  * choice    1 -> "right", 0 -> "left", blank -> omission (dropped downstream)
-  * correct_side 1 -> "right", 0 -> "left"
-  * outcome   omission if no response, else correct/error from choice==correct_side
-  * stage_cat leading contiguous block of 90/10 orientation trials -> "training",
-              everything after the first non-90/10 difficulty -> "test"
-              (matches the "first 10-15 orientation trials" note in load_human.py)
+Leading run of 90/10 trials is labelled stage_cat="training", the rest "test".
 
 Usage:
     python scripts/ogformat_to_combined.py OUT.csv IN1_OGformat.csv [IN2 ...]
@@ -51,7 +34,6 @@ def convert_one(path: str) -> pd.DataFrame:
                       low_memory=False)
     src = src.sort_values("trial").reset_index(drop=True)
 
-    # stage_cat: leading contiguous run of 90/10 trials is orientation/training.
     stage_cat = []
     in_training = True
     for _, r in src.iterrows():

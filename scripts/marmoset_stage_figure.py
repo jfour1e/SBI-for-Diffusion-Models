@@ -1,14 +1,5 @@
 #!/usr/bin/env python
-"""Marmoset genotype x stage figure: how the Shank3-WT contrast changes with difficulty.
-
-Form: the data's job is CHANGE ALONG AN ORDERED AXIS with uncertainty, so each parameter is
-a small multiple over stages ordered by evidence reliability — not a bar chart, and not the
-stage-averaged forest, which is exactly what hides a sign-flipping effect (the drift main
-effect averages to ~0 precisely because it crosses over).
-
-Colour encodes POLARITY (a diverging pair: which genotype is higher) because that is the
-point of the figure; position encodes magnitude; marker fill encodes whether the 95% CrI
-excludes zero. Three separate channels, so nothing rests on colour alone.
+"""Marmoset genotype x stage figure: per-stage Shank3 - WT contrasts for each parameter.
 
     python scripts/marmoset_stage_figure.py
 """
@@ -27,14 +18,12 @@ FIT = os.environ.get("FIT", "hierarchical/marmoset")
 OUTDIR = os.environ.get("OUTDIR", "hierarchical/figures_marmoset")
 DPI = int(os.environ.get("DPI", "300"))
 
-# Reference palette: slot 2 orange (Shank3 higher) / slot 1 blue (Shank3 lower) as the
-# diverging pair, with a neutral grey midpoint at the null.
+# orange = Shank3 higher, blue = Shank3 lower
 POS, NEG = "#eb6834", "#2a78d6"
 SURFACE, INK, INK_2, INK_MUTED, GRID = "#fcfcfb", "#0b0b0b", "#52514e", "#8a8983", "#e3e2dd"
 
 STAGES = ["100-0", "90-10", "80-20", "70-30", "60-40", "randomProb"]
-# randomProb has no fixed pulse reliability, so it is set apart by a gap rather than being
-# implied to sit one step beyond 60-40 on a coherence axis.
+# randomProb is offset from the ordered stages.
 XPOS = [0, 1, 2, 3, 4, 5.6]
 PARAM_ORDER = ["v", "w_err", "p_lapse", "tau", "B", "a0", "w_corr"]
 PARAM_LABEL = {
@@ -58,7 +47,6 @@ def panel(ax, sub, name, headline):
     sig = sub["excludes_zero"].to_numpy()
 
     ax.axhline(0, color=INK_MUTED, lw=1.0, ls=(0, (4, 3)), zorder=2)
-    # Connecting line stays neutral: it shows the trajectory, not the polarity.
     ax.plot(XPOS, med, color=INK_MUTED, lw=1.2, alpha=0.55, zorder=3)
     for x, m, l, h, s in zip(XPOS, med, lo, hi, sig):
         c = POS if m > 0 else NEG
@@ -92,7 +80,7 @@ def main():
     axes[0].set_ylabel("Shank3 − WT  (unconstrained)", color=INK_2)
     axes[4].set_ylabel("Shank3 − WT  (unconstrained)", color=INK_2)
 
-    # Last cell carries the legend and the reading instructions instead of an 8th parameter.
+    # Last cell holds the legend.
     lg = axes[7]
     lg.axis("off")
     handles = [

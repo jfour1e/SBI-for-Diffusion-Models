@@ -1,60 +1,54 @@
 # Python
 __pycache__/
-**/__pycache__/
 *.pyc
 *.pyo
+.pytest_cache/
 
 # Environments
-.venv/
+.venv*/
 .env
 
-# Editor / OS
+# Editor / OS / tooling
 .vscode/
+.claude/
 .DS_Store
 
-# Trained model weights (large binaries)
-models/
+# Data (large and/or participant data; never commit)
+/*.csv
+/*.csv.gz
+/*.provenance.json
+*_OGformat.csv
+for_ryan_*/
+
+# Model weights and pre-simulated corpora
 *.pt
-
-# Run outputs (auto-generated; do not commit)
-logs/
-sbi-logs/
-sbc_outputs/
-sbc_outputs_lapse/
-sbc_npe_outputs*/
-npe_outputs/
-npe_outputs_lapse/
-marmoset_outputs/
-marmoset_outputs_mixed/
-group_outputs*/
-prior_predictive_outputs*/
-posterior_update_outputs*/
-model_comparison*/
-# Hierarchical stage-2 fits/figures. Anchored with a leading slash so it does NOT
-# match the src/sbi_for_diffusion_models/hierarchical/ package.
-/hierarchical/
-ppc_svgs/
-
-# Pre-simulated corpora (large; regenerable from priors)
+models/
+models_*/
 corpus/
 corpus_*/
 
-# Smoke-test artifacts (not real runs)
-models_smoke/
-
-# Local data (large; do not commit)
-marmoset_data.csv.gz
-ALLspecies_trials_combined.csv
-*_trials_combined.csv
-*.csv.gz
-*_OGformat.csv
-new_humans_*.csv
-
-# Collaborator drops (large; do not commit)
-for_ryan_*/
+# Run outputs
+logs/
+sbi-logs/
+group_outputs*/
+/hierarchical/
+common_test_outputs/
+score_outputs/
+figures_*/
+vabs_outputs/
+vabs_bayes/
+model_comparison*/
+prior_predictive_outputs*/
+posterior_update_outputs*/
+sbc_outputs*/
+sbc_npe_outputs*/
+npe_outputs*/
+marmoset_outputs*/
+ppc_svgs/
 
 # Cluster job scripts
 *.sh
 
-# Local docs (not committed)
+# Local docs
 MOUSE_PIPELINE.md
+HIER_DEBUG_LOG.md

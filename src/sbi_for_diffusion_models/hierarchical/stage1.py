@@ -1,21 +1,13 @@
 """Stage 1: turn per-unit NPE posterior samples into hierarchical-model observations.
 
-For each unit (a marmoset session, or a human subject) we summarise its NPE posterior in
-unconstrained space as a Gaussian `N(m, S)`, then divide out the NPE training prior to
-recover the implied likelihood. In canonical form, with a division fraction `lam`:
+Each unit's posterior is summarised in unconstrained space as `N(m, S)` and the NPE
+prior is divided out with fraction `lam`:
 
     Lambda(lam) = inv(S) - lam * inv(Sigma0)
     h(lam)      = inv(S) @ m - lam * inv(Sigma0) @ mu0
     S_tilde     = inv(Lambda)          m_tilde = S_tilde @ h
 
-`lam = 1` is full prior division (the correct generative semantics); `lam = 0` leaves
-`(m_tilde, S_tilde) = (m, S)`, the naive measurement-error form. Fractional values in
-between exist because `Lambda(1)` is NOT positive definite for about 29% of marmoset units
-— Task 1 traced that almost entirely to `p_lapse`, which the marmoset data barely
-constrain. See HIERARCHICAL_PLAN.md for the measurements.
-
-Downstream, stage 2 needs only `(m_tilde, S_tilde)`: because the level above is Gaussian,
-the per-unit latent marginalises out analytically and there are no per-session latents.
+`lam = 1` is full division; `lam = 0` leaves `(m_tilde, S_tilde) = (m, S)`.
 """
 from __future__ import annotations
 
@@ -26,32 +18,15 @@ import pandas as pd
 
 from .transforms import UnconstrainedPrior, to_unconstrained
 
-# Minimum fraction of the prior precision that must survive division IN EVERY DIRECTION,
-# enforced in prior-standardised coordinates so it means the same thing in every dimension.
-# Equivalently: no direction's measurement variance may exceed 1/EPS_FRAC times the prior
-# variance.
-#
-# This started at 0.01 tied to the smallest prior precision, which was effectively inert for
-# the tighter dimensions (`v`, `w_*`) and let near-uninformative posteriors produce point
-# estimates tens of prior SDs from the prior mean — four human subjects, two of them in the
-# 10-subject PMS group, which was enough on its own to manufacture a spurious 5-10x
-# "increased between-subject variability" result. See HIERARCHICAL_PLAN.md.
+# Minimum fraction of prior precision kept after division in every direction
+# (in prior-standardised coordinates).
 EPS_FRAC = 0.25
 
-# Robust covariance: drop samples further than this many robust SDs from the median on any
-# dimension.
+# Robust covariance: drop samples beyond this many robust SDs from the median on any dimension.
 TRIM_SD = 6.0
 
-# Robust estimation is the DEFAULT, on measured grounds (Task 2 of HIERARCHICAL_PLAN.md).
-# Marmoset `a0` posteriors are a sharp spike plus a handful of far-flung draws — verified by
-# eye to be outliers, not a second mode. Those draws inflate the `a0` variance by >1.25x in
-# 96/287 units and up to 4.26x, which would make a third of units look materially less
-# informative than they are and under-weight them in the hierarchy. Trimming removes that
-# inflation without moving the mean (median shift 0.014 robust SDs) and leaves every other
-# dimension essentially untouched (median inflation <=1.02). Pass robust=False for the raw
-# sample covariance as a sensitivity check.
 ROBUST_DEFAULT = True
-# Never trim down below this many samples; fall back to the raw covariance instead.
+# If trimming would leave fewer samples than this, use the raw covariance.
 MIN_SAMPLES_AFTER_TRIM = 500
 
 DIVIDE_MODES = ("adaptive", "full", "none")
@@ -71,8 +46,7 @@ class UnitStats:
     min_eig_full: float                        # eigmin(Lambda) at lam=1
     pd_full: bool                              # whether full division was admissible
     n_trimmed: int = 0
-    # Carries `var_ratio` (per-dimension posterior/prior variance ratio; >=1 means the data
-    # did not improve on the prior there) plus any caller-supplied identifiers.
+    # `var_ratio` (per-dim posterior/prior variance) plus caller-supplied identifiers
     meta: dict = field(default_factory=dict, repr=False)
 
 
@@ -83,12 +57,7 @@ def _symmetrise(A: np.ndarray) -> np.ndarray:
 def gaussian_summary(
     z: np.ndarray, *, robust: bool = ROBUST_DEFAULT, trim_sd: float = TRIM_SD
 ) -> tuple[np.ndarray, np.ndarray, int]:
-    """Gaussian summary (mean, covariance) of unconstrained posterior samples.
-
-    With `robust=True` (the default — see `ROBUST_DEFAULT`), samples beyond `trim_sd` robust
-    SDs (MAD-scaled) from the median on ANY dimension are dropped first. Returns
-    (m, S, n_trimmed).
-    """
+    """Return (m, S, n_trimmed) for unconstrained samples, optionally MAD-trimmed first."""
     z = np.asarray(z, dtype=np.float64)
     if z.ndim != 2:
         raise ValueError(f"expected (n_samples, D), got {z.shape}")
@@ -99,7 +68,7 @@ def gaussian_summary(
     if robust:
         med = np.median(z, axis=0)
         mad = np.median(np.abs(z - med), axis=0) * 1.4826
-        mad = np.where(mad > 0, mad, np.inf)  # a degenerate dim never triggers a trim
+        mad = np.where(mad > 0, mad, np.inf)
         keep = (np.abs(z - med) / mad < trim_sd).all(axis=1)
         if keep.sum() >= MIN_SAMPLES_AFTER_TRIM:
             n_trimmed = int(len(z) - keep.sum())
@@ -111,15 +80,7 @@ def gaussian_summary(
 
 
 def _standardise(m: np.ndarray, S: np.ndarray, prior: UnconstrainedPrior):
-    """Map to coordinates where the NPE prior is exactly N(0, I).
-
-    Everything about the prior division is done here. The algebra is identical to working in
-    raw coordinates (verified by test), but the eigenvalue floor becomes SCALE-FREE, which
-    matters a great deal: in raw coordinates a single scalar floor is inevitably tied to one
-    dimension's scale and is then far too weak for the tighter ones. That is exactly how
-    near-uninformative `v` posteriors were slipping through and producing point estimates
-    tens of prior SDs from the prior mean.
-    """
+    """Map to coordinates where the NPE prior is N(0, I)."""
     sd = prior.scale_arr
     m_std = (np.asarray(m) - prior.loc_arr) / sd
     S_std = _symmetrise(np.asarray(S) / np.outer(sd, sd))
@@ -139,17 +100,8 @@ def _eigmin_std(S_std_inv: np.ndarray, lam: float) -> float:
 def max_division_fraction(
     S: np.ndarray, prior: UnconstrainedPrior, *, eps_frac: float = EPS_FRAC
 ) -> float:
-    """Largest `lam` in [0, 1] such that every direction retains >= `eps_frac` of the prior
-    precision after division.
-
-    Computed in prior-standardised coordinates, where the prior precision is the identity, so
-    `eps_frac` means the same thing in every dimension regardless of its prior scale. This
-    also bounds the resulting measurement covariance: no direction can exceed
-    `1/eps_frac` times the prior variance.
-
-    Because `eigmin(inv(S') - lam*I) = eigmin(inv(S')) - lam` is exactly linear in `lam`,
-    the answer is closed-form — no search needed.
-    """
+    """Largest `lam` in [0, 1] keeping >= `eps_frac` of the (standardised) prior precision
+    in every direction; closed form since eigmin(inv(S') - lam*I) = eigmin(inv(S')) - lam."""
     _m, S_std = _standardise(np.zeros(prior.n_dims), S, prior)
     base = float(np.linalg.eigvalsh(np.linalg.inv(S_std)).min())
     return float(np.clip(base - eps_frac, 0.0, 1.0))
@@ -166,7 +118,7 @@ def divide_prior(
     """Divide the NPE prior out of a Gaussian posterior summary.
 
     mode:
-      "adaptive" — lam = the largest admissible fraction (default; see plan)
+      "adaptive" — lam = the largest admissible fraction
       "full"     — lam = 1, raising if that is not positive definite
       "none"     — lam = 0, i.e. the naive measurement-error form
 
@@ -195,8 +147,6 @@ def divide_prior(
     else:
         lam = max_division_fraction(S, prior, eps_frac=eps_frac)
 
-    # Standardised prior is N(0, I), so the potential term is just inv(S')m' (the prior mean
-    # contributes nothing) and the back-transform restores the raw-coordinate answer.
     Lam_std = _symmetrise(S_std_inv - lam * np.eye(prior.n_dims))
     S_tilde_std = _symmetrise(np.linalg.inv(Lam_std))
     m_tilde_std = S_tilde_std @ (S_std_inv @ m_std)
@@ -226,8 +176,6 @@ def unit_stats(
     m_tilde, S_tilde, lam = divide_prior(
         m, S, prior, mode=mode, eps_frac=eps_frac
     )
-    # Reported in standardised units: the fraction of prior precision surviving full
-    # division in the weakest direction. Comparable across dimensions and across species.
     _ms, S_std = _standardise(m, S, prior)
     min_eig_full = _eigmin_std(np.linalg.inv(S_std), 1.0)
     eps = eps_frac
@@ -250,11 +198,7 @@ def unit_stats(
 
 
 def stage1_table(units: list[UnitStats], prior: UnconstrainedPrior) -> pd.DataFrame:
-    """Tidy one row per unit: identifiers, lam, PD status, and m_tilde / sd per parameter.
-
-    The full S_tilde matrices are NOT flattened in here — save those as a separate array so
-    stage 2 reads them without parsing column names.
-    """
+    """One row per unit: identifiers, lam, PD status, and m / m_tilde / sd per parameter."""
     rows = []
     for u in units:
         r = dict(
@@ -283,7 +227,7 @@ def stage1_arrays(units: list[UnitStats]) -> tuple[np.ndarray, np.ndarray]:
 
 
 def divide_summary(units: list[UnitStats]) -> dict:
-    """Aggregate prior-division diagnostics, for the manifest. Never leave lam unreported."""
+    """Aggregate prior-division diagnostics for the manifest."""
     lam = np.array([u.lam for u in units], dtype=float)
     pd_full = np.array([u.pd_full for u in units], dtype=bool)
     return dict(

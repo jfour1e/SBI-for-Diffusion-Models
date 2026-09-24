@@ -1,33 +1,8 @@
 #!/usr/bin/env python
-"""Stage 2 driver: fit the hierarchical model and write the contrasts.
+"""Stage 2: fit the hierarchical model and write the group contrasts to OUTDIR.
 
-Two species paths, one script:
-
-* **two-level** (humans) — one session per subject, so the stage-1 unit IS the subject.
-* **three-level** (marmosets, and mice later) — sessions nest inside animals nest inside
-  groups, with stage as a fixed effect and engagement as a session-level covariate.
-
-Which one runs is decided by `spec.has_subject_level`, never by a flag, so a species cannot
-be fitted with the wrong structure by mistake.
-
-Outputs (in OUTDIR)
--------------------
-  trace.nc                    full posterior (arviz netcdf)
-  stage1_units.csv            per-unit stage-1 summaries, lam, PD status
-  group_mean_contrasts.csv    non-reference minus reference, per parameter
-  variability_contrasts.csv   log sigma ratios, per parameter (level=between[,within])
-  group_means_natural.csv     group-level typical values in natural units
-  shrinkage_estimates.csv     raw vs partial-pooled per-unit estimates
-  diagnostics.csv             R-hat / ESS per population parameter
-  contrast_draws.npz          raw contrast draws, for cross-species alignment (Task 6)
-  unit_downweighting.csv      per-unit Student-t weight u (outlier diagnostic)
-  manifest.json               everything needed to reproduce, plus diagnostics summary
-
-three-level only:
-  per_stage_contrasts.csv     Delta + beta_gxs[group, stage]
-  covariate_effects.csv       beta_eng, per parameter
-  animal_estimates.csv        shrinkage-corrected per-animal estimates
-  design_counts.csv           sessions per (group, stage) — the design, made visible
+Two-level (subject units, humans) or three-level (sessions within animals, marmosets),
+chosen by `spec.has_subject_level`.
 
 Usage
 -----
@@ -56,23 +31,16 @@ POP_DIST = os.environ.get("POP_DIST", "student_t")
 ANIMAL_DIST = os.environ.get("ANIMAL_DIST", "normal")
 EPS_FRAC_ENV = os.environ.get("EPS_FRAC")
 MIN_TRIALS = int(os.environ.get("MIN_TRIALS", "0"))
-# Sensitivity arm: drop weakly identified dimensions before the prior division.
+# parameters to drop before the prior division
 DROP_PARAMS = tuple(p for p in os.environ.get("DROP_PARAMS", "").split(",") if p)
 NUM_WARMUP = int(os.environ.get("NUM_WARMUP", "1000"))
 NUM_SAMPLES = int(os.environ.get("NUM_SAMPLES", "1000"))
 NUM_CHAINS = int(os.environ.get("NUM_CHAINS", "4"))
 SEED = int(os.environ.get("SEED", "0"))
 KAPPA = float(os.environ.get("KAPPA", "3.0"))
-# Historical name TAU_LOG_SD kept as a fallback so old submit scripts still work.
 SIGMA_LOG_SD = float(os.environ.get("SIGMA_LOG_SD", os.environ.get("TAU_LOG_SD", "0.5")))
 TARGET_ACCEPT = float(os.environ.get("TARGET_ACCEPT", "0.8"))
-# --- CPU parallelism -------------------------------------------------------------------
-# `nproc` reports 1 here only because OMP_NUM_THREADS=1; the real allocation is NSLOTS (SGE)
-# and CPU affinity is wider. JAX exposes one host device by default, so num_chains>1 with
-# chain_method="sequential" serialises the chains onto a single core AND recompiles per
-# chain. Forcing one host device per chain and using chain_method="parallel" measured 47.1s
-# -> 2.1s on the human two-level model (4 chains x 400 iters). Must be set BEFORE jax is
-# imported, hence at module scope.
+# one XLA host device per chain for chain_method="parallel"; set before jax is imported
 CHAIN_METHOD = os.environ.get("CHAIN_METHOD", "parallel")
 _slots = int(os.environ.get("NSLOTS", os.environ.get("SLURM_CPUS_PER_TASK", "4")))
 HOST_DEVICES = int(os.environ.get("HOST_DEVICES", max(1, min(_slots, NUM_CHAINS))))
@@ -82,27 +50,16 @@ if CHAIN_METHOD == "parallel" and HOST_DEVICES > 1:
         os.environ["XLA_FLAGS"] = (
             f"{_xla} --xla_force_host_platform_device_count={HOST_DEVICES}").strip()
 
-# Diagnostic gates. A fit that violates these is reported as FAILED, not quietly used.
-# Live NUTS progress. Off by default (it is noisy in batch logs), but for multi-hour runs
-# there is otherwise NO way to tell progress from a hung job — the only signals are CPU time
-# and memory. Set PROGRESS=1 for a calibration run to measure iterations/sec on a given node.
 PROGRESS = os.environ.get("PROGRESS", "0") in ("1", "true", "True")
 MAX_RHAT = float(os.environ.get("MAX_RHAT", "1.01"))
 MIN_ESS = float(os.environ.get("MIN_ESS", "400"))
 
-# Hard cohort gate, same contract as scripts/fit_all_humans.py. `"ASD=71,TD=33,PMS=7"` for
-# the corrected human cohort; empty disables the check and records checked=false.
-# Stage 2 must not be able to inherit a wrong cohort from stage 1 without saying so.
+# expected group counts, e.g. "ASD=71,TD=33,PMS=7"; empty disables the check
 EXPECT_GROUPS_RAW = os.environ.get("EXPECT_GROUPS", "")
 
 
 def _source_provenance(source_dir: str) -> list[dict]:
-    """Provenance for the stage-1 artifacts this fit consumes.
-
-    Records the stage-1 manifest and unit table by content hash, and — transitively — the
-    trials file stage 1 itself read, so a stage-2 result can always be traced back to raw
-    data. This is the gap that made the 206-subject human fit unauditable.
-    """
+    """Provenance records for the stage-1 manifest, unit table, and stage-1 inputs."""
     from sbi_for_diffusion_models.provenance import file_provenance
 
     recs = []
@@ -112,7 +69,6 @@ def _source_provenance(source_dir: str) -> list[dict]:
         p = os.path.join(source_dir, fname)
         if os.path.exists(p):
             recs.append(file_provenance(p, role=role))
-    # Transitively pull the raw trials file recorded by stage 1.
     mpath = os.path.join(source_dir, "manifest.json")
     if os.path.exists(mpath):
         with open(mpath) as f:
@@ -150,12 +106,7 @@ def _diagnostics(idata, var_names, outdir):
 
 
 def _downweighting(post, outdir, unit_names, group_of_unit, label="unit"):
-    """Report and save the Student-t mixing weights.
-
-    Never report a variability contrast without this — Task 3 showed a Normal population
-    fabricates variability findings, and `u` is the evidence that the robust model is
-    actually catching the offenders rather than merely being robust in principle.
-    """
+    """Report and save the Student-t mixing weights."""
     nu_d = np.asarray(post["nu"])
     u_d = np.asarray(post["u"]).mean(axis=0)
     print(f"  population df nu: median={np.median(nu_d):.2f} "
@@ -234,10 +185,7 @@ def fit_two_level(spec, prior, H, jax, MCMC, NUTS, az):
         extra["downweighting"] = _downweighting(
             post, OUTDIR, unit_names, [labels[g] for g in group_idx], "subject")
     mu_group = np.asarray(post["mu_group"])
-    # Under a Student-t population, `sigma_between` is the t SCALE; `sigma_between_sd` is
-    # the implied actual SD (larger by sqrt(nu/(nu-2))). Report the SD, since that is what
-    # "between-unit variability" means to a reader. Between-group CONTRASTS are identical
-    # either way, because nu is shared and the factor cancels.
+    # sigma_between is the Student-t scale; sigma_between_sd is the implied SD
     sigma_b = np.asarray(post.get("sigma_between_sd", post["sigma_between"]))
     sigma_b_scale = np.asarray(post["sigma_between"])
     L_corr = np.asarray(post["L_corr"]) if "L_corr" in post else None
@@ -291,7 +239,7 @@ def fit_three_level(spec, prior, H, jax, MCMC, NUTS, az):
 
     H.stage1_table(units, prior).to_csv(os.path.join(OUTDIR, "stage1_units.csv"),
                                         index=False)
-    design = H.units_to_design(units, spec)      # runs its own indexing self-check
+    design = H.units_to_design(units, spec)
     labels = design.group_labels
     ref = spec.reference_group
     ref_i = design.reference_index(ref)
@@ -354,7 +302,7 @@ def fit_three_level(spec, prior, H, jax, MCMC, NUTS, az):
     sigma_between = np.asarray(post.get("sigma_between_sd", post["sigma_between"]))
     sigma_within = np.asarray(post.get("sigma_within_sd", post["sigma_within"]))
 
-    # Identifiability constraints, verified on the DRAWS rather than trusted.
+    # check identifiability constraints on the draws
     con = dict(
         max_abs_beta_gxs_reference=float(np.abs(beta_gxs[:, ref_i]).max()),
         max_abs_beta_gxs_stage_sum=float(np.abs(beta_gxs.sum(axis=2)).max()),
@@ -386,10 +334,7 @@ def fit_three_level(spec, prior, H, jax, MCMC, NUTS, az):
         ce = H.covariate_effects(beta_cov, design.covariate_names, prior)
         ce.to_csv(os.path.join(OUTDIR, "covariate_effects.csv"), index=False)
 
-    # `mu_group` is the group level at covariate = 0 (a DISENGAGED session, since engagement
-    # is coded 0/1 and not centred). Natural-units reporting also gets the level at the
-    # observed mean engagement, which is the more representative summary. Group CONTRASTS
-    # are unaffected either way: beta_eng is shared across groups, so it cancels.
+    # mu_group is at covariate = 0; also write group means at the mean covariate
     H.group_means_natural(mu_group, labels, prior).to_csv(
         os.path.join(OUTDIR, "group_means_natural.csv"), index=False)
     if beta_cov is not None:
@@ -397,7 +342,7 @@ def fit_three_level(spec, prior, H, jax, MCMC, NUTS, az):
         H.group_means_natural(mu_group + shift[:, None, :], labels, prior).to_csv(
             os.path.join(OUTDIR, "group_means_natural_at_mean_covariate.csv"), index=False)
 
-    # Unpooled per-animal means, for the shrinkage figure.
+    # unpooled per-animal means
     raw_animal = np.zeros((design.n_animals, prior.n_dims))
     for a in range(design.n_animals):
         raw_animal[a] = design.m_obs[design.animal_idx == a].mean(axis=0)
@@ -473,7 +418,8 @@ def main() -> None:
 
     import sbi_for_diffusion_models.hierarchical as H
 
-    spec = H.spec_for(SPECIES)
+    # model_name (and so the prior) is read from the stage-1 manifest in SOURCE_DIR
+    spec = H.spec_for(SPECIES, SOURCE_DIR)
     os.makedirs(OUTDIR, exist_ok=True)
     prior = spec.prior()
     if DROP_PARAMS:
@@ -481,7 +427,8 @@ def main() -> None:
 
     print(f"=== stage 2: {spec.name} "
           f"({'three-level' if spec.has_subject_level else 'two-level'}) ===")
-    print(f"  model={spec.model_name}  prior: {prior.describe()}")
+    print(f"  model={spec.model_name} (from {SOURCE_DIR}/manifest.json)  "
+          f"prior: {prior.describe()}")
     print(f"  source={SOURCE_DIR}  outdir={OUTDIR}")
     print(f"  divide_mode={DIVIDE_MODE}  robust={ROBUST}  corr={CORR}  "
           f"pop_dist={POP_DIST}  eps_frac={EPS_FRAC_ENV or H.EPS_FRAC}"
@@ -498,9 +445,7 @@ def main() -> None:
     runner = fit_three_level if spec.has_subject_level else fit_two_level
     result, ok = runner(spec, prior, H, jax, MCMC, NUTS, az)
 
-    # Hard cohort gate on the UNITS THAT WERE ACTUALLY FITTED. For humans the unit is the
-    # subject, so this is directly the 71/33/7 check; for marmosets the unit is a session,
-    # so an expectation here would be session counts (leave EXPECT_GROUPS empty).
+    # cohort check on fitted units (subjects for humans, sessions for marmosets)
     expected = parse_expect_groups(EXPECT_GROUPS_RAW)
     cohort = assert_cohort(result["group_counts"], expected, what=f"{spec.name} stage-2 cohort")
     print(f"\n  cohort: {cohort['counts']} (total {cohort['total']}) — "

@@ -1,25 +1,7 @@
 #!/usr/bin/env python
-"""Compare the engaged-sessions-only marmoset refit against the all-sessions fit.
-
-Answers the collaborator's question directly: for each parameter (w_err first),
-does the WT vs Shank3 difference survive when only engaged sessions are used?
-
-The baseline defaults to group_outputs_ar_120k_anylen, which used the SAME model,
-seed, and pooling rule (MIN_TRIALS=1, MIN_POOLED=64) as the engaged run — so the
-only thing that differs between the two tables is the engagement filter itself.
-
-Outputs (in ENGAGED_DIR)
------------------------
-  engaged_vs_all_per_stage.csv   per (param, stage): both groups' means, both
-                                 effect sizes, both p-values, and whether the
-                                 effect survives
-  engaged_vs_all_summary.csv     one row per param x stage for w_err et al.,
-                                 wide format for pasting into email/thesis
-  engaged_vs_all_paired.csv      within-animal paired shift (engaged - all) per
-                                 param x stage x group
-  engaged_vs_all_<param>.png     per-parameter figure: all-sessions vs engaged,
-                                 per stage, both groups
-  engaged_vs_all_report.md       human-readable writeup
+"""Compare the engaged-sessions-only marmoset refit against the all-sessions fit,
+per parameter and stage (Shank3 vs WT). Writes engaged_vs_all_* tables, figures
+and a report to ENGAGED_DIR.
 
 Usage
 -----
@@ -44,15 +26,11 @@ ENGAGED_DIR  = os.environ.get("ENGAGED_DIR", "group_outputs_engaged")
 BASELINE_DIR = os.environ.get("BASELINE_DIR", "group_outputs_ar_120k_anylen")
 CELLS_CSV    = os.environ.get("CELLS_CSV", "all_animals_all_stages.csv")
 ALPHA        = float(os.environ.get("ALPHA", "0.05"))
-# Stages reported as primary. 60-40 is excluded by default: the flat 62% accuracy
-# bar is miscalibrated there against a task ceiling of ~60%, so its "disengaged"
-# sessions are not true disengagement.
 STAGES = [s.strip() for s in os.environ.get(
     "STAGES", "100-0,90-10,80-20,70-30,randomProb").split(",") if s.strip()]
 FLAGGED_STAGES = [s.strip() for s in os.environ.get(
     "FLAGGED_STAGES", "60-40").split(",") if s.strip()]
 PARAMS_ENV = os.environ.get("PARAMS", "").strip()
-# w_err first — it is the parameter the collaborator asked about.
 PARAM_ORDER = ["w_err", "w_corr", "v", "B", "a0", "tau", "p_lapse", "lam"]
 
 
@@ -84,8 +62,7 @@ def _group_test(sk: np.ndarray, wt: np.ndarray) -> dict:
 
 
 def match_cells(base: pd.DataFrame, eng: pd.DataFrame) -> pd.DataFrame:
-    """Restrict the all-sessions table to the (animal, stage) cells the engaged
-    refit actually produced, so the two arms cover the same animals."""
+    """Restrict `base` to the (animal, stage) cells present in `eng`."""
     eng_cells = set(map(tuple, eng[["animal", "stage"]].values))
     keep = [(a, s) in eng_cells for a, s in base[["animal", "stage"]].values]
     return base[keep].copy()
@@ -106,16 +83,9 @@ def _verdict(p_ref: float, p_eng: float, d_ref: float, d_eng: float) -> tuple[bo
 
 def per_stage_comparison(eng: pd.DataFrame, base: pd.DataFrame,
                          params: list[str], stages: list[str]) -> pd.DataFrame:
-    """Three arms per (param, stage):
+    """Group tests per (param, stage) for arms all / all_matched / engaged.
 
-      all          every cell in the all-sessions baseline (the published number)
-      all_matched  baseline restricted to the cells the engaged run actually fit
-      engaged      engaged-sessions-only refit
-
-    `verdict` compares engaged against `all_matched`, so a lost effect is
-    attributable to the engagement filter rather than to animals dropping out of
-    the table when they have too few engaged trials. `verdict_vs_all` compares
-    against the full baseline for reference.
+    `verdict` compares engaged against all_matched; `verdict_vs_all` against all.
     """
     base_matched = match_cells(base, eng)
 
@@ -151,11 +121,7 @@ def per_stage_comparison(eng: pd.DataFrame, base: pd.DataFrame,
 
 def paired_shift(eng: pd.DataFrame, base: pd.DataFrame,
                  params: list[str], stages: list[str]) -> pd.DataFrame:
-    """Within-animal engaged-minus-all shift, per param x stage x group.
-
-    This isolates what the engagement filter did to each animal's estimate,
-    independent of which animals happen to be in each table.
-    """
+    """Within-animal engaged-minus-all shift, per param x stage x group."""
     key = ["animal", "group", "stage"]
     rows = []
     for param in params:
@@ -181,8 +147,7 @@ def paired_shift(eng: pd.DataFrame, base: pd.DataFrame,
 
 def plot_param(eng: pd.DataFrame, base: pd.DataFrame, param: str,
                stages: list[str], comp: pd.DataFrame, outpath: str) -> None:
-    """Two panels: all-sessions and engaged-only, group means +/- SEM per stage,
-    plus per-animal points, so shrink-vs-survive is visible at a glance."""
+    """Two panels (all-sessions, engaged-only): group mean +/- SEM per stage."""
     fig, axes = plt.subplots(1, 2, figsize=(13, 4.6), sharey=True)
     colors = {"WT": "steelblue", "Shank3": "tomato"}
     rng = np.random.default_rng(0)
@@ -341,13 +306,7 @@ def _engagement_csv_path() -> str | None:
 
 
 def engagement_summary(csv_path: str) -> pd.DataFrame:
-    """Fraction of sessions labelled engaged, per stage x genotype.
-
-    Reported so the group stats sit next to the exposure they are conditioned on:
-    if one genotype loses far more sessions, that is what the refit is correcting
-    for. Genotype here is the engagement CSV's own label, uppercased to match the
-    trial data's "Shank3".
-    """
+    """Fraction of sessions labelled engaged, per stage x genotype."""
     e = pd.read_csv(csv_path)
     if e["engaged"].dtype == object:
         e["engaged"] = e["engaged"].astype(str).str.strip().str.lower().isin(

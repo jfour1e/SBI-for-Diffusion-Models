@@ -1,24 +1,10 @@
 #!/usr/bin/env python
-"""Task 1 of HIERARCHICAL_PLAN.md: feasibility probe for the two-stage hierarchical model.
+"""Feasibility probe for the two-stage hierarchical model on existing stage-1 posteriors.
 
-Answers two questions, on posteriors that are already on disk, before any new fitting:
+Reports how often Lambda_i = inv(S_i) - inv(Sigma0) is positive definite, the
+fallback division fraction lam_i, and per-dimension Gaussianity in unconstrained space.
 
-1. Is the implied per-unit likelihood usable? The hierarchical model needs
-   Lambda_i = inv(S_i) - inv(Sigma0) to be positive definite. A non-PD Lambda_i means the
-   posterior is no narrower than the prior in some direction — the data did not constrain
-   it — and the prior cannot be fully divided out for that unit. Reports the PD rate and
-   the distribution of the fallback division fraction lam_i.
-
-2. How Gaussian are the posteriors in unconstrained space? The plan approximates each
-   q_i(z) by a Gaussian; this reports skew / excess kurtosis / a normality statistic per
-   dimension so we know which dimensions the approximation strains.
-
-All transforms, prior extraction, and the lam_i search come from
-`sbi_for_diffusion_models.hierarchical` so there is exactly one implementation.
-
-Usage
------
-    python scripts/hierarchical_probe.py
+Usage:
     OUTDIR=hierarchical/probe python scripts/hierarchical_probe.py
 """
 from __future__ import annotations
@@ -85,8 +71,6 @@ def run_source(label: str, model_name: str, pattern: str) -> pd.DataFrame | None
             continue
         parts = f.split(os.sep)
         unit = "/".join(parts[-3:-1]) if len(parts) >= 3 else f
-        # Both covariance estimators: `raw` is what the Task 1 numbers in
-        # HIERARCHICAL_PLAN.md were measured with, `robust` is the current default.
         u = unit_stats(theta, prior, unit=unit, mode="adaptive", robust=False)
         u_rob = unit_stats(theta, prior, unit=unit, mode="adaptive", robust=True)
 
@@ -96,7 +80,6 @@ def run_source(label: str, model_name: str, pattern: str) -> pd.DataFrame | None
                  n_trimmed=u_rob.n_trimmed)
         for d, nm in enumerate(names):
             r[f"var_ratio_{d}"] = float(u.meta["var_ratio"][d])
-            # How much the raw covariance is inflated by outlier draws in this dimension.
             r[f"var_inflation_{d}"] = float(u.S[d, d] / u_rob.S[d, d])
         r.update(gaussianity(to_unconstrained(theta, prior.kinds)))
         rows.append(r)

@@ -1,9 +1,4 @@
-"""
-Prior distributions for the RT-choice model.
-
-Custom wrappers (LogisticNormal, ExpNormal) around TransformedDistribution
-that are compatible with sbi's MultipleIndependent.to(device).
-"""
+"""Prior distributions for the RT-choice model (LogisticNormal / ExpNormal wrappers usable with sbi)."""
 from __future__ import annotations
 
 import torch
@@ -16,24 +11,14 @@ from torch.distributions import (
 
 
 def _ar_marginal() -> Normal:
-    """Normal(0, 0.25) on w_corr / w_err: zero-centered (no AR effect),
-    tail mostly within ±0.5; simulator clamps a0_eff to [0,1] anyway."""
+    """Normal(0, 0.25) prior for w_corr / w_err."""
     return Normal(torch.tensor([0.0]), torch.tensor([0.25]))
 from torch.distributions.transforms import ExpTransform, SigmoidTransform
 from sbi.utils import MultipleIndependent
 
 
 class _SbiCompatibleTransformed(Distribution):
-    """
-    Base for TransformedDistribution wrappers that survive
-    ``MultipleIndependent.to(device)``.
-
-    sbi reconstructs distributions via
-    ``type(dist)(**{k: v.to(dev) for k,v in dist.__dict__ if tensor})``.
-    Raw TransformedDistribution breaks because its ctor needs positional args.
-    These subclasses store ``loc`` and ``scale`` as direct tensor attrs so the
-    reconstruction round-trips correctly.
-    """
+    """TransformedDistribution wrapper that survives ``MultipleIndependent.to(device)`` (loc/scale stored as tensor attrs)."""
 
     has_rsample = True
 
@@ -77,38 +62,25 @@ class ExpNormal(_SbiCompatibleTransformed):
 
 
 def build_prior_theta() -> Distribution:
-    """
-    Prior over theta = [a0, lam, v, B, tau].
-
-    All priors are Normal in unconstrained space, pushed through Sigmoid (for
-    [0,1]-bounded params) or Exp (for positive params).  This gives the MCMC
-    sampler Gaussian geometry in the unconstrained space.
-    """
+    """Prior over theta = [a0, lam, v, B, tau]."""
     return MultipleIndependent(
         [
             LogisticNormal(torch.tensor([0.0]), torch.tensor([0.5])),   # a0  ∈ (0,1)
-            ExpNormal(torch.tensor([-1.5]), torch.tensor([0.35])),      # lam ∈ (0,∞)  loc -1.0→-1.5, scale 0.5→0.35: mean ~0.24, avoids high-lam timeouts with OU→B/2
+            ExpNormal(torch.tensor([-1.5]), torch.tensor([0.35])),      # lam ∈ (0,∞)
             ExpNormal(torch.tensor([0.0]), torch.tensor([0.5])),        # v   ∈ (0,∞)
-            ExpNormal(torch.tensor([1.0]), torch.tensor([0.35])),       # B   ∈ (0,∞)  scale 0.5→0.35: tighter tail, mean ~2.9, avoids high-B timeouts with OU→B/2
+            ExpNormal(torch.tensor([1.0]), torch.tensor([0.35])),       # B   ∈ (0,∞)
             LogisticNormal(torch.tensor([0.0]), torch.tensor([1.5])),   # tau ∈ (0,1)
         ]
     )
 
-# for new lapse model
 def build_prior_theta_lapse() -> Distribution:
-    """
-    Prior over theta = [a0, lam, v, B, tau, p_lapse].
-
-    All priors are Normal in unconstrained space, pushed through Sigmoid (for
-    [0,1]-bounded params) or Exp (for positive params).  This gives the MCMC
-    sampler Gaussian geometry in the unconstrained space.
-    """
+    """Prior over theta = [a0, lam, v, B, tau, p_lapse]."""
     return MultipleIndependent(
         [
             LogisticNormal(torch.tensor([0.0]), torch.tensor([0.5])),   # a0  ∈ (0,1)
-            ExpNormal(torch.tensor([-1.5]), torch.tensor([0.35])),      # lam ∈ (0,∞)  loc -1.0→-1.5, scale 0.5→0.35: mean ~0.24, avoids high-lam timeouts with OU→B/2
+            ExpNormal(torch.tensor([-1.5]), torch.tensor([0.35])),      # lam ∈ (0,∞)
             ExpNormal(torch.tensor([0.0]), torch.tensor([0.5])),        # v   ∈ (0,∞)
-            ExpNormal(torch.tensor([1.0]), torch.tensor([0.35])),       # B   ∈ (0,∞)  scale 0.5→0.35: tighter tail, mean ~2.9, avoids high-B timeouts with OU→B/2
+            ExpNormal(torch.tensor([1.0]), torch.tensor([0.35])),       # B   ∈ (0,∞)
             LogisticNormal(torch.tensor([0.0]), torch.tensor([1.5])),   # tau ∈ (0,1)
             LogisticNormal(torch.tensor([-3.0]), torch.tensor([0.7])), # lapse ∈ (0,1)
         ]
@@ -116,11 +88,7 @@ def build_prior_theta_lapse() -> Distribution:
 
 
 def build_prior_theta_noleak() -> Distribution:
-    """
-    Prior over theta = [a0, v, B, tau] (no leak; pure Brownian accumulator).
-
-    Drops `lam` from build_prior_theta; remaining marginals are identical.
-    """
+    """Prior over theta = [a0, v, B, tau] (no leak)."""
     return MultipleIndependent(
         [
             LogisticNormal(torch.tensor([0.0]), torch.tensor([0.5])),   # a0  ∈ (0,1)
@@ -132,11 +100,7 @@ def build_prior_theta_noleak() -> Distribution:
 
 
 def build_prior_theta_lapse_noleak() -> Distribution:
-    """
-    Prior over theta = [a0, v, B, tau, p_lapse] (no leak; pure Brownian + lapse).
-
-    Drops `lam` from build_prior_theta_lapse; remaining marginals are identical.
-    """
+    """Prior over theta = [a0, v, B, tau, p_lapse] (no leak)."""
     return MultipleIndependent(
         [
             LogisticNormal(torch.tensor([0.0]), torch.tensor([0.5])),   # a0  ∈ (0,1)
@@ -208,23 +172,7 @@ def build_prior_theta_lapse_noleak_ar() -> Distribution:
     )
 
 
-# ---------------------------------------------------------------------------
-# Mouse-retuned priors
-#
-# The mouse task runs on a faster timescale than the marmoset/human task
-# (100 ms pulses, T_MAX = 5 s) and the animals respond quickly (median RT
-# ~0.4 s ≈ 4 pulses). The marmoset priors place too much mass on a large
-# non-decision time `tau` (median 0.5 s) and a large boundary `B` (median
-# ~2.7), which over-predicts slow RTs. The mouse marginals below are shifted:
-#   tau : LogisticNormal(-1.95, 0.5)  -> median ~0.13 s, 95th ~0.24 s (< typical RT)
-#   B   : ExpNormal(0.4, 0.35)        -> median ~1.5 (fewer pulses to a decision)
-#   v   : ExpNormal(-1.2, 0.5)        -> median ~0.30 per-pulse kick
-#   a0  : LogisticNormal(0, 0.5)      -> unbiased start (unchanged)
-#   p_lapse : LogisticNormal(-3, 0.7) -> median ~0.05 (unchanged)
-#   w_* : Normal(0, 0.25)             -> zero-centered AR bias (unchanged)
-# These are starting values, validated against the real mouse RT/accuracy
-# distributions by scripts/prior_predictive_check.py (SPECIES=mouse).
-# ---------------------------------------------------------------------------
+# ---- mouse priors (v1) ----
 
 def _mouse_a0() -> Distribution:
     return LogisticNormal(torch.tensor([0.0]), torch.tensor([0.5]))
@@ -263,3 +211,119 @@ def build_prior_theta_lapse_noleak_ar_mouse() -> Distribution:
         ]
     )
 
+
+# ---- prior versions ----
+# v1: the hand-set builders above. v2: per-species (loc, scale) transcribed from
+# prior_v2/prior_v2_spec.json (derivation in scripts/derive_prior_v2.py).
+PRIOR_VERSIONS = ("v1", "v2")
+
+# kind of unconstrained->natural link, per parameter name
+PARAM_KINDS = {
+    "a0": "sigmoid",
+    "lam": "exp",
+    "v": "exp",
+    "B": "exp",
+    "tau": "sigmoid",
+    "p_lapse": "sigmoid",
+    "w_corr": "identity",
+    "w_err": "identity",
+}
+
+# (loc, scale) in unconstrained space, per species, per parameter.
+PRIOR_SPEC_V2: dict[str, dict[str, tuple[float, float]]] = {
+    "marmoset": {
+        "a0":      (0.0497, 0.7044),
+        "v":       (-1.3042, 0.3946),
+        "B":       (1.3276, 0.4256),
+        "tau":     (0.9623, 0.8954),
+        "p_lapse": (-2.6519, 1.1662),
+        "w_corr":  (0.0734, 0.1250),
+        "w_err":   (0.0130, 0.1250),
+    },
+    "human": {
+        "a0":      (0.0063, 0.2500),
+        "v":       (-0.5803, 0.5490),
+        "B":       (1.1241, 0.6584),
+        "tau":     (0.1072, 1.5531),
+        "p_lapse": (-3.6957, 0.8169),
+        "w_corr":  (0.0484, 0.1250),
+        "w_err":   (-0.0771, 0.2130),
+    },
+    "mouse": {
+        "a0":      (0.0572, 0.6910),
+        "v":       (-1.5585, 0.5000),
+        "B":       (0.4819, 0.3500),
+        "tau":     (-1.8344, 0.5000),
+        "p_lapse": (-3.9828, 0.7000),
+        "w_corr":  (0.1132, 0.1250),
+        "w_err":   (0.0575, 0.1250),
+    },
+}
+
+PRIOR_SPEC_V2_SPECIES = tuple(PRIOR_SPEC_V2)
+
+
+def _marginal(kind: str, loc: float, scale: float) -> Distribution:
+    """One unconstrained-Normal prior component with the requested link."""
+    lt = torch.tensor([float(loc)])
+    st = torch.tensor([float(scale)])
+    if kind == "sigmoid":
+        return LogisticNormal(lt, st)
+    if kind == "exp":
+        return ExpNormal(lt, st)
+    if kind == "identity":
+        return Normal(lt, st)
+    raise ValueError(f"unknown link kind {kind!r}")
+
+
+def build_prior_v2(species: str, param_names) -> Distribution:
+    """Build the v2 prior for `species` over `param_names`, in that order."""
+    if species not in PRIOR_SPEC_V2:
+        raise ValueError(
+            f"Unknown species {species!r} for prior v2; "
+            f"options: {sorted(PRIOR_SPEC_V2)}"
+        )
+    spec = PRIOR_SPEC_V2[species]
+    missing = [p for p in param_names if p not in spec]
+    if missing:
+        raise ValueError(
+            f"prior v2 for {species} has no marginal for {missing}; "
+            f"available: {sorted(spec)}"
+        )
+    return MultipleIndependent(
+        [_marginal(PARAM_KINDS[p], *spec[p]) for p in param_names]
+    )
+
+
+_AR_PARAMS = ("a0", "v", "B", "tau", "p_lapse", "w_corr", "w_err")
+_NOAR_PARAMS = ("a0", "v", "B", "tau", "p_lapse")
+
+
+def build_prior_theta_lapse_noleak_ar_v2_marmoset() -> Distribution:
+    """v2 marmoset prior over [a0, v, B, tau, p_lapse, w_corr, w_err]."""
+    return build_prior_v2("marmoset", _AR_PARAMS)
+
+
+def build_prior_theta_lapse_noleak_ar_v2_human() -> Distribution:
+    """v2 human prior over [a0, v, B, tau, p_lapse, w_corr, w_err]."""
+    return build_prior_v2("human", _AR_PARAMS)
+
+
+def build_prior_theta_lapse_noleak_v2_marmoset() -> Distribution:
+    """v2 marmoset prior over [a0, v, B, tau, p_lapse] (no AR)."""
+    return build_prior_v2("marmoset", _NOAR_PARAMS)
+
+
+def build_prior_theta_lapse_noleak_v2_human() -> Distribution:
+    """v2 human prior over [a0, v, B, tau, p_lapse] (no AR)."""
+    return build_prior_v2("human", _NOAR_PARAMS)
+
+
+def build_prior_theta_lapse_noleak_ar_v2_mouse() -> Distribution:
+    """v2 mouse prior over [a0, v, B, tau, p_lapse, w_corr, w_err]."""
+    return build_prior_v2("mouse", _AR_PARAMS)
+
+
+def build_prior_theta_lapse_noleak_v2_mouse() -> Distribution:
+    """v2 mouse prior over [a0, v, B, tau, p_lapse] (no AR)."""
+    return build_prior_v2("mouse", _NOAR_PARAMS)

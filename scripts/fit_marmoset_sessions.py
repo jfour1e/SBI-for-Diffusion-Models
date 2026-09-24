@@ -1,30 +1,7 @@
-"""Stage 1 for marmosets: ONE amortized NPE posterior per SESSION (Task 4).
+"""Marmoset stage 1: one amortized NPE posterior per session, plus stage-1 diagnostics.
 
-Why per-session
----------------
-`scripts/fit_all_marmosets_all_stages.py` pools every session of an (animal, stage) cell
-into a single observation, which makes session-to-session variability invisible and
-inseparable from between-animal variability. The three-level hierarchical model of
-HIERARCHICAL_PLAN.md needs the session level as its own level, so stage 1 fits sessions
-INDIVIDUALLY. Nothing here pools.
-
-This is amortized posterior evaluation only — NPE is NOT retrained. The checkpoint is the
-same one behind `group_outputs_ar_120k_anylen`, so the per-session and per-cell analyses
-stay commensurable (and so the reconciliation check below is meaningful).
-
-Every session is fit, with NO trial floor. A short session yields a wide `S_tilde` and is
-down-weighted automatically by the hierarchy; deleting it would throw away real
-information. `n_trials` is recorded per session so a floor can be applied later as a
-sensitivity analysis (`load_marmoset_session_units(min_trials=...)`) instead of being
-baked in here.
-
-Outputs (default OUTDIR=group_outputs_sessions)
-----------------------------------------------
-  animals/<animal>/<stage>/<session_datetime>/posterior.npy   (N_POST, D) natural space
-  all_sessions.csv        one row per session + per-parameter posterior mean/sd
-  sessions_stage1.csv     stage-1 summary per session (lam, PD, m_tilde, var_ratio)
-  reconciliation.csv      per-cell check against the pooled per-cell run
-  manifest.json           config, session counts, skips WITH REASONS, diagnostics
+Writes animals/<animal>/<stage>/<session>/posterior.npy, all_sessions.csv,
+sessions_stage1.csv, reconciliation.csv and manifest.json under OUTDIR.
 
 Usage
 -----
@@ -37,6 +14,7 @@ Usage
 """
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import time
@@ -66,9 +44,6 @@ from sbi_for_diffusion_models.run_config import RUN_CONFIG_PARAMS
 
 cfg = RUN_CONFIG_PARAMS
 
-# All six stages. Engagement is a covariate in stage 2, not a filter, which is what lets
-# 60-40 stay in despite the flat 62% engagement bar being miscalibrated against its ~60%
-# task ceiling.
 ALL_STAGES = ["100-0", "90-10", "80-20", "70-30", "60-40", "randomProb"]
 
 STAGES     = [s.strip() for s in os.environ.get("STAGES", ",".join(ALL_STAGES)).split(",")
@@ -85,26 +60,25 @@ ENGAGEMENT_CSV = os.environ.get(
     "ENGAGEMENT_CSV",
     "for_ryan_2026-07-26/for_ryan_2026-07-26/marmoset_session_engagement.csv",
 )
-# No trial floor: every session is fit. Kept as an env knob only so a sensitivity run can
-# be reproduced from the command line; the default is the one the plan calls for.
 MIN_TRIALS = int(os.environ.get("MIN_TRIALS", "0"))
 ANIMALS_FILTER = os.environ.get("ANIMALS", "").strip()
-# Pooled per-cell run to reconcile against (acceptance criterion 2).
+# pooled per-cell run to reconcile against
 REF_OUTDIR = os.environ.get("REF_OUTDIR", "group_outputs_ar_120k_anylen")
 SKIP_FIT = os.environ.get("SKIP_FIT", "0") not in ("0", "", "false", "False")
-# Degeneracy threshold: |m_tilde - mu0| / sigma0 beyond this in ANY dimension.
+# degeneracy threshold on |m_tilde - mu0| / sigma0 in any dimension
 DEGEN_SD = float(os.environ.get("DEGEN_SD", "12"))
-# Rejection-sampling budget per session, see `sample_within_support`.
+# rejection-sampling budget per session
 SAMPLE_BATCH = int(os.environ.get("SAMPLE_BATCH", "20000"))
 MAX_DRAWS = int(os.environ.get("MAX_DRAWS", "4000000"))
-# Below this many in-support draws a session's Gaussian summary is not trustworthy, so the
-# session is omitted (loudly, in the manifest) rather than fit on a handful of draws.
+# sessions with fewer in-support draws are omitted
 MIN_KEEP = int(os.environ.get("MIN_KEEP", "500"))
 
-SPEC = H.MARMOSET_SPEC
-if MODEL_NAME != SPEC.model_name:
-    print(f"[warn] MODEL_NAME={MODEL_NAME!r} differs from the marmoset spec's "
-          f"{SPEC.model_name!r}; stage-1 priors come from the spec.")
+if MODEL_NAME not in H.MARMOSET_SPEC.stage1_model_names:
+    raise SystemExit(
+        f"MODEL_NAME={MODEL_NAME!r} is not a known marmoset stage-1 model "
+        f"{H.MARMOSET_SPEC.stage1_model_names}; add it there if it really is one."
+    )
+SPEC = dataclasses.replace(H.MARMOSET_SPEC, model_name=MODEL_NAME)
 
 
 def _default_model_file(model_name: str) -> str:
@@ -116,12 +90,7 @@ MODEL_FILE = os.environ.get("MODEL_FILE", _default_model_file(MODEL_NAME))
 
 
 def load_engagement(csv_path: str) -> dict[tuple[str, str, str], dict]:
-    """(animal, stage, session_datetime) -> engagement label + responded accuracy.
-
-    The `group` column of this file is deliberately ignored: genotype always comes from the
-    trial-level data, so the per-session and per-cell runs carry identical group labels
-    (this file spells it SHANK3, the trial data Shank3).
-    """
+    """(animal, stage, session_datetime) -> engagement label + responded accuracy."""
     e = pd.read_csv(csv_path)
     need = {"name", "stage", "session_datetime", "engaged"}
     missing = need - set(e.columns)
@@ -151,18 +120,9 @@ def load_engagement(csv_path: str) -> dict[tuple[str, str, str], dict]:
 def sample_within_support(
     posterior: DirectPosterior, x_emb: torch.Tensor, n_post: int,
 ) -> tuple[np.ndarray, float, int]:
-    """`DirectPosterior.sample` with a hard budget, plus the acceptance rate.
+    """Rejection-sample the posterior within prior support, with a draw budget.
 
-    Identical in distribution to `posterior.sample((n_post,), x=x_emb)`: the same flow is
-    the proposal and the same "inside the prior support" test accepts. The difference is
-    that sbi's `accept_reject_sample` loops until it has `n_post` accepted draws, with no
-    upper bound — and on a few marmoset sessions the flow puts essentially ZERO mass inside
-    the prior support (measured: 0.000% acceptance on short, erratic sessions), where that
-    loop never terminates. Per-cell pooling never hit this because pooled observations are
-    long and ordinary; per-session fitting does.
-
-    Returns (samples, acceptance_rate, n_drawn). Fewer than `n_post` samples come back when
-    the budget runs out; the caller decides what to do with that, and records it.
+    Returns (samples, acceptance_rate, n_drawn); may return fewer than `n_post` samples.
     """
     from sbi.utils.sbiutils import within_support
 
@@ -187,11 +147,7 @@ def fit_cell_sessions(
     device: str, outdir: str, autoregressive: bool,
     engagement: dict, param_names: list[str],
 ) -> tuple[list[dict], list[dict]]:
-    """Fit every session of one (animal, stage) cell, individually.
-
-    The CSV is read ONCE per cell here; the returned session list is then looped over.
-    Re-reading it per session (2130 times) would be needlessly slow.
-    """
+    """Fit every session of one (animal, stage) cell individually."""
     rows: list[dict] = []
     skips: list[dict] = []
 
@@ -228,8 +184,6 @@ def fit_cell_sessions(
         samples, acc_rate, n_drawn = sample_within_support(posterior, x_emb, N_POST)
 
         if len(samples) < MIN_KEEP:
-            # NOT a silent skip: the session is omitted from all_sessions.csv and the
-            # reason, with the measured acceptance rate, goes into the manifest.
             skips.append(dict(
                 animal=animal, stage=stage, session_datetime=sess,
                 n_trials=int(m["n_trials"]),
@@ -302,8 +256,6 @@ def run_fits() -> None:
     print(f"Found {n_sessions_expected} sessions in {len(roster)} (animal, stage) cells "
           f"across {roster['name'].nunique()} animals, stages={STAGES}")
 
-    # Every session we intend to fit must have an engagement label, or `engaged` would be
-    # silently missing for it. Fail loudly here rather than mid-run.
     unlabelled = [k for k in
                   zip(sess_index["name"].astype(str), sess_index["stage"].astype(str),
                       sess_index["session_datetime"].astype(str))
@@ -369,8 +321,7 @@ def run_fits() -> None:
     df.to_csv(out_csv, index=False)
     print(f"\nSaved {len(df)} session rows -> {out_csv}")
 
-    # Nothing may go missing silently: every expected session is either in the CSV or has
-    # a skip entry naming it (or naming its whole cell).
+    # record a skip for any expected session that was neither fit nor explained
     fit_keys = set(zip(df["animal"].astype(str), df["stage"].astype(str),
                        df["session_datetime"].astype(str)))
     explained_sessions = {(s["animal"], s["stage"], s["session_datetime"]) for s in skips}
@@ -391,9 +342,6 @@ def run_fits() -> None:
         n_post=N_POST, seed=SEED, device=device,
         stages=STAGES, min_trials=MIN_TRIALS, pooled=False,
         data_path=DATA_PATH, engagement_csv=ENGAGEMENT_CSV,
-        # Provenance: resolved path + size + mtime + content hash for every input, so a
-        # result can always be traced to the exact bytes it came from. See
-        # src/sbi_for_diffusion_models/provenance.py for why this is mandatory.
         inputs=[
             file_provenance(DATA_PATH, role="trials_csv"),
             file_provenance(ENGAGEMENT_CSV, role="engagement_csv"),
@@ -493,7 +441,6 @@ def diagnostics(outdir: str) -> tuple[dict, list[H.UnitStats]]:
               f"{deg.loc[deg['degenerate'], 'n_trials'].median():.0f} vs "
               f"{deg.loc[~deg['degenerate'], 'n_trials'].median():.0f}")
 
-    # PD rate by stage/group too — the same confounding worry applies to lam.
     pd_by = (pd.DataFrame(dict(group=[u.meta["group"] for u in units],
                                stage=[u.meta["stage"] for u in units],
                                pd_full=[u.pd_full for u in units],
@@ -524,26 +471,12 @@ def diagnostics(outdir: str) -> tuple[dict, list[H.UnitStats]]:
 
 
 def reconcile(outdir: str, units: list[H.UnitStats], ref_outdir: str) -> dict:
-    """Acceptance criterion 2.
-
-    The pooled per-cell posterior should be (approximately) the prior times the product of
-    that cell's per-session likelihoods:
+    """Compare pooled means predicted from per-session fits with the pooled per-cell run.
 
         Lambda_pool = inv(Sigma0) + sum_i inv(S_tilde_i)
         m_pool      = inv(Lambda_pool) @ (inv(Sigma0) @ mu0 + sum_i inv(S_tilde_i) @ m_tilde_i)
 
-    so `m_pool` predicted from the per-session fits must match the mean of the existing
-    pooled posterior in `ref_outdir`. A systematic offset would mean the embedding or the
-    session selection is wrong.
-
-    Two further columns exist to separate the possible causes of any offset:
-
-    * `n_trials` vs `n_trials_ref` — an exact check that the per-session run saw the SAME
-      trials as the pooled run. If these match, session selection is not the problem.
-    * `dfull_*` — the same prediction with `lam = 1` in every dimension, i.e. exact prior
-      division with no `eps_frac` floor (`Lambda = sum_i inv(S_i) - (K-1) inv(Sigma0)`,
-      skipped when that is not positive definite). Comparing `d_*` with `dfull_*` isolates
-      how much of any discrepancy is the adaptive floor rather than the fits themselves.
+    `dfull_*` columns use exact division (lam = 1, no eps_frac floor).
     """
     prior = SPEC.prior()
     D = prior.n_dims
@@ -580,7 +513,7 @@ def reconcile(outdir: str, units: list[H.UnitStats], ref_outdir: str) -> dict:
         S_pool = np.linalg.inv(Lam)
         m_pool = S_pool @ h
 
-        # Exact (lam=1) division, no eps_frac floor: prior counted once across K sessions.
+        # exact (lam=1) division, no eps_frac floor
         Lam_f = -(len(cell) - 1) * P0
         h_f = -(len(cell) - 1) * (P0 @ mu0)
         for u in cell:
@@ -592,7 +525,7 @@ def reconcile(outdir: str, units: list[H.UnitStats], ref_outdir: str) -> dict:
 
         sd_ref = np.sqrt(np.diag(S_ref))
         sd_pool = np.sqrt(np.diag(S_pool))
-        mc = sd_ref / np.sqrt(len(z_ref))       # MC error of the reference mean
+        mc = sd_ref / np.sqrt(len(z_ref))
         d = dict(animal=animal, group=str(r.group), stage=stage,
                  n_sessions=len(cell), n_sessions_ref=int(r.n_sessions),
                  n_trials=int(sum(u.meta["n_trials"] for u in cell)),
@@ -621,9 +554,7 @@ def reconcile(outdir: str, units: list[H.UnitStats], ref_outdir: str) -> dict:
           f"{len(missing_ref)} reference cells absent from the per-session run) ===")
     n_trials_mismatch = int((rec_all["n_trials"] != rec_all["n_trials_ref"]).sum())
     n_sess_mismatch = int((rec_all["n_sessions"] != rec_all["n_sessions_ref"]).sum())
-    # Cells where a session was omitted (leakage) are not a like-for-like comparison: the
-    # prediction is missing one session's likelihood. Summarise on the matched cells and
-    # say how many were set aside.
+    # summarise on trial-matched cells only
     rec = rec_all[rec_all["n_trials"] == rec_all["n_trials_ref"]].copy()
     if rec.empty:
         rec = rec_all
