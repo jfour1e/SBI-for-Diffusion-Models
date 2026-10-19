@@ -13,6 +13,8 @@ Env vars:
   LR_SCHEDULE    constant | cosine (per-epoch, to 0 at MAX_EPOCHS; default constant)
   WEIGHT_DECAY   AdamW weight decay (default 0.0)
   AUX_WEIGHT     weight on the unit-level auxiliary NLL (default 1.0)
+  UNIT_HEAD      1 = add the per-unit posterior flow p(z_i | cohort) (default 0)
+  UNIT_WEIGHT    weight on the unit flow NLL (default 1.0)
   BUFFER_CHUNKS  training chunks shuffled together (default 8)
   MAX_EPOCHS     default 300
   PATIENCE       epochs without val improvement before stopping (default 20)
@@ -116,14 +118,15 @@ def batch_design(d: dict, idx, dev) -> tuple[torch.Tensor, torch.Tensor]:
             torch.as_tensor(d["group_idx"][idx].astype(np.int64), device=dev))
 
 
-def build(meta: dict, device) -> tuple[CohortNPE, CohortDesign | DesignSampler, CohortHyperprior]:
+def build(meta: dict, device, unit_head: bool = False) -> tuple[CohortNPE, CohortDesign | DesignSampler, CohortHyperprior]:
     layout = layout_from_meta(meta)
     hp = CohortHyperprior.for_model(meta["model_name"], layout.groups, **meta["hyperprior"])
     n_ref = layout.n_units if isinstance(layout, CohortDesign) else layout.n_ref
     emb = CohortEmbedding(trial_dim=trial_feature_dim(max_num_pulses(), ar=True),
                           n_groups=layout.n_groups, d_unit=hp.d_unit,
                           t_ref=layout.t_sim, n_ref=n_ref)
-    net = CohortNPE(emb, d_phi=hp.d_phi, phi_loc=hp.phi_loc(), phi_scale=hp.phi_scale())
+    net = CohortNPE(emb, d_phi=hp.d_phi, phi_loc=hp.phi_loc(), phi_scale=hp.phi_scale(),
+                    unit_head=unit_head, z_loc=hp.unit_prior.loc_arr, z_scale=hp.unit_prior.scale_arr)
     return net.to(device), layout, hp
 
 
@@ -135,6 +138,8 @@ def main() -> None:
     lr_schedule = os.environ.get("LR_SCHEDULE", "constant")
     wd = float(os.environ.get("WEIGHT_DECAY", "0.0"))
     aux_w = float(os.environ.get("AUX_WEIGHT", "1.0"))
+    unit_head = os.environ.get("UNIT_HEAD", "0") == "1"
+    unit_w = float(os.environ.get("UNIT_WEIGHT", "1.0"))
     buffer_chunks = int(os.environ.get("BUFFER_CHUNKS", "8"))
     max_epochs = int(os.environ.get("MAX_EPOCHS", "300"))
     patience = int(os.environ.get("PATIENCE", "20"))
@@ -145,8 +150,9 @@ def main() -> None:
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     meta = read_meta(corpus_dir)
-    net, layout, hp = build(meta, dev)
-    print(f"layout: {type(layout).__name__} groups={layout.groups} t_sim={layout.t_sim}", flush=True)
+    net, layout, hp = build(meta, dev, unit_head=unit_head)
+    print(f"layout: {type(layout).__name__} groups={layout.groups} t_sim={layout.t_sim} "
+          f"unit_head={unit_head}", flush=True)
 
     tr_files = split_files(corpus_dir, "train")
     va = load_split(corpus_dir, "val")
@@ -157,8 +163,8 @@ def main() -> None:
         n_trials, group_idx = batch_design(d, idx, dev)
         phi = torch.as_tensor(d["phi"][idx], device=dev)
         z_std = torch.as_tensor(hp.standardize_units(d["z"][idx]), device=dev, dtype=torch.float32)
-        flow_nll, aux_nll = net.losses(x, n_trials, group_idx, phi, z_std)
-        return flow_nll.mean(), aux_nll.mean()
+        flow_nll, aux_nll, unit_nll = net.losses(x, n_trials, group_idx, phi, z_std)
+        return flow_nll.mean(), aux_nll.mean(), unit_nll.mean()
 
     opt = torch.optim.AdamW(net.parameters(), lr=lr, weight_decay=wd)
     if lr_schedule == "cosine":
@@ -185,32 +191,34 @@ def main() -> None:
     for epoch in range(start, max_epochs):
         t0 = time.time()
         net.train()
-        tr_f = tr_a = 0.0
+        tr_f = tr_a = tr_u = 0.0
         n_steps = 0
         order = rng.permutation(len(tr_files))
         for c in range(0, len(order), buffer_chunks):
             buf = load_files([tr_files[i] for i in order[c:c + buffer_chunks]], meta)
             perm = rng.permutation(buf["phi"].shape[0])
             for i in range(0, len(perm) - batch + 1, batch):
-                f, a = run(buf, np.sort(perm[i:i + batch]))
-                loss = f + aux_w * a
+                f, a, u = run(buf, np.sort(perm[i:i + batch]))
+                loss = f + aux_w * a + unit_w * u
                 opt.zero_grad()
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(net.parameters(), 5.0)
                 opt.step()
-                tr_f += f.item(); tr_a += a.item(); n_steps += 1
+                tr_f += f.item(); tr_a += a.item(); tr_u += u.item(); n_steps += 1
         lr_epoch = opt.param_groups[0]["lr"]
         if sched is not None:
             sched.step()
         net.eval()
-        va_f = va_a = 0.0
+        va_f = va_a = va_u = 0.0
         with torch.no_grad():
             for i in range(0, n_va, batch):
-                f, a = run(va, np.arange(i, min(i + batch, n_va)))
+                f, a, u = run(va, np.arange(i, min(i + batch, n_va)))
                 w = min(batch, n_va - i) / n_va
-                va_f += f.item() * w; va_a += a.item() * w
+                va_f += f.item() * w; va_a += a.item() * w; va_u += u.item() * w
         row = {"epoch": epoch, "train_flow": tr_f / n_steps, "train_aux": tr_a / n_steps,
                "val_flow": va_f, "val_aux": va_a, "lr": lr_epoch, "sec": time.time() - t0}
+        if unit_head:
+            row.update({"train_unit": tr_u / n_steps, "val_unit": va_u})
         hist.append(row)
         print(json.dumps({k: round(v, 4) for k, v in row.items()}), flush=True)
         with open(os.path.join(out_dir, "history.json"), "w") as f:
@@ -219,6 +227,7 @@ def main() -> None:
             best, bad = va_f, 0
             torch.save({"state_dict": net.state_dict(), "meta": meta, "epoch": epoch,
                         "val_flow": va_f, "aux_weight": aux_w, "weight_decay": wd,
+                        "unit_head": unit_head, "unit_weight": unit_w,
                         "lr": lr, "lr_schedule": lr_schedule, "max_epochs": max_epochs, "seed": seed,
                         "n_train_chunks": len(tr_files)}, os.path.join(out_dir, "best.pt"))
         else:

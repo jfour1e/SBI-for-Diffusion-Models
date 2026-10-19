@@ -15,6 +15,7 @@ Env vars:
   CORPUS_DIR   default cohort_corpus/lapse_noleak_ar_human_v2 (for the x sanity check)
   N_POST       posterior samples (default 20000)
   N_LOCAL      draws written to local_phi.npz (default 256)
+  N_POST_UNIT  per-subject posterior samples, unit-head networks only (default 2000)
   REF_GROUP    default TD
 """
 from __future__ import annotations
@@ -28,7 +29,7 @@ import pandas as pd
 import torch
 
 sys.path.insert(0, os.path.dirname(__file__))
-from cohort_npe_eval import load_members, quantities, sample_mixture  # noqa: E402
+from cohort_npe_eval import load_members, quantities, sample_mixture, sample_units_mixture  # noqa: E402
 from cohort_npe_train import batch_x, load_files, read_meta, split_files  # noqa: E402
 
 from sbi_for_diffusion_models.cohort_npe import CohortDesign, design_from_fit_csv  # noqa: E402
@@ -72,6 +73,7 @@ def main() -> None:
     corpus_dir = os.environ.get("CORPUS_DIR", "cohort_corpus/lapse_noleak_ar_human_v2")
     n_post = int(os.environ.get("N_POST", "20000"))
     n_local = int(os.environ.get("N_LOCAL", "256"))
+    n_post_unit = int(os.environ.get("N_POST_UNIT", "2000"))
     out_dir = os.path.join(run_dir, "real")
     os.makedirs(out_dir, exist_ok=True)
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -128,6 +130,22 @@ def main() -> None:
     with pd.option_context("display.width", 200, "display.max_rows", 200):
         print(summ.round(3).to_string(index=False))
         print(nat.round(3).to_string(index=False))
+
+    if not nets[0].unit_head:
+        return
+    zs = sample_units_mixture(nets, torch.as_tensor(x, device=dev), n_trials, group_idx, n_post_unit)
+    np.savez(os.path.join(out_dir, "posterior_units_real.npz"), z=zs, subjects=np.array(design.subjects),
+             group_idx=design.group_idx, n_trials=design.n_trials)
+    rows = []
+    for i, subj in enumerate(design.subjects):
+        theta = to_constrained(zs[:, i, :], hp.unit_prior.kinds)
+        for d, p in enumerate(hp.unit_prior.param_names):
+            lo, med, hi = np.percentile(theta[:, d], [5, 50, 95])
+            rows.append({"subject": subj, "group": design.groups[design.group_idx[i]],
+                         "n_trials": int(design.n_trials[i]), "param": p,
+                         "median": med, "q05": lo, "q95": hi})
+    pd.DataFrame(rows).to_csv(os.path.join(out_dir, "unit_posterior.csv"), index=False)
+    print(f"wrote per-subject posteriors for {design.n_units} subjects", flush=True)
 
 
 if __name__ == "__main__":

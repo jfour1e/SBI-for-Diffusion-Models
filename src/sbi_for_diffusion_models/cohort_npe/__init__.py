@@ -4,6 +4,7 @@
 `simulate` draws phi -> unit z -> sessions, `network` maps a whole cohort to p(phi | cohort).
 """
 from .design import PAD_GROUP, CohortDesign, DesignSampler, design_from_fit_csv, stack_designs, trials_pool_from_fit_csv
+from .design_animal import PAD_ANIMAL, AnimalCohortDesign, animal_design_from_data, stack_animal_designs
 from .hyperprior import HYPERPRIOR_PRESETS, CohortHyperprior
 from .network import CohortEmbedding, CohortNPE
 from .storage import is_packed, pack_x, unpack_x, unpack_x_torch
