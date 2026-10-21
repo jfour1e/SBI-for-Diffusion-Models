@@ -48,6 +48,7 @@ def main():
 
     chunk_idx = _resolve_chunk_index()
     seed = SEED_BASE + chunk_idx
+    torch.manual_seed(seed)
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
     dev = torch.device(device)
