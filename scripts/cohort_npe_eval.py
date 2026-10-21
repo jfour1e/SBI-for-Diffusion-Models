@@ -4,7 +4,8 @@
 Quantities: every phi dimension, plus group contrasts mu[g] - mu[ref] per unit parameter.
 For random-design corpora the same metrics are also written per tercile of cohort size
 (total N and each group's N). With a unit head, per-unit posteriors p(z_i | cohort) are
-scored the same way, pooled over units and split by group.
+scored the same way, pooled over units and split by group; animal corpora also score the
+per-animal posteriors (metrics_animals.csv).
 
 Env vars:
   RUN_DIR      default $OUT_DIR, then cohort_npe_runs/pilot (reads best.pt, writes eval/)
@@ -14,7 +15,7 @@ Env vars:
   CORPUS_DIR   default cohort_corpus/lapse_noleak_ar_human_v2 (reads <SPLIT>_*.npz)
   N_POST       posterior samples per cohort (default 1000)
   N_POST_UNIT  per-unit posterior samples (default 200)
-  REF_GROUP    default TD
+  REF_GROUP    default TD (WT for animal corpora)
 """
 from __future__ import annotations
 
@@ -29,9 +30,9 @@ import pandas as pd
 import torch
 
 sys.path.insert(0, os.path.dirname(__file__))
-from cohort_npe_train import batch_design, batch_x, build, load_split  # noqa: E402
+from cohort_npe_train import batch_design, batch_x, build, is_animal, load_split  # noqa: E402
 
-from sbi_for_diffusion_models.cohort_npe import sample_population  # noqa: E402
+from sbi_for_diffusion_models.cohort_npe import sample_population, sample_population_animal  # noqa: E402
 
 N_BINS = 10
 CHI2_CRIT = 16.92
@@ -71,23 +72,71 @@ def _member_sizes(n_members: int, n_post: int) -> list[int]:
     return [n_post // n_members + (i < n_post % n_members) for i in range(n_members)]
 
 
-def sample_mixture(nets, x, n_trials, group_idx, n_post: int) -> np.ndarray:
-    """x (1, N, T, F), n_trials/group_idx (1, N) -> (n_post, d_phi), split evenly across members."""
-    return np.concatenate([net.sample(x, n_trials, group_idx, m)[:, 0].cpu().numpy()
+def sample_mixture(nets, x, design, n_post: int) -> np.ndarray:
+    """x (1, N, T, F), design = batch_design tuple -> (n_post, d_phi), split evenly across members."""
+    return np.concatenate([net.sample(x, *design, m)[:, 0].cpu().numpy()
                            for net, m in zip(nets, _member_sizes(len(nets), n_post)) if m > 0])
 
 
-def sample_units_mixture(nets, x, n_trials, group_idx, n_post: int) -> np.ndarray:
-    """x (1, N, T, F) -> (n_post, N, D) unit posterior samples in unconstrained units."""
-    return np.concatenate([net.sample_units(x, n_trials, group_idx, m)[0][:, 0].cpu().numpy()
+def sample_units_mixture(nets, x, design, n_post: int, level: str = "units") -> np.ndarray:
+    """x (1, N, T, F) -> (n_post, N, D) posterior samples in unconstrained units; level units | animals."""
+    fn = "sample_units" if level == "units" else "sample_animals"
+    return np.concatenate([getattr(net, fn)(x, *design, m)[0][:, 0].cpu().numpy()
                            for net, m in zip(nets, _member_sizes(len(nets), n_post)) if m > 0])
 
 
-def unit_prior_sd(hp, n: int = 20000) -> np.ndarray:
-    """Marginal prior SD of a unit's z per parameter, (D,)."""
+def unit_prior_sd(hp, n: int = 20000, level: str = "units") -> np.ndarray:
+    """Marginal prior SD of a unit's (or animal's) z per parameter, (D,)."""
     gi = (np.arange(n) % hp.n_groups)[:, None]
-    _, z = sample_population(hp, gi, np.random.default_rng(0))
+    rng = np.random.default_rng(0)
+    if level == "units" and hp.session_level:
+        _, _, z = sample_population_animal(hp, gi, np.zeros((n, 1), dtype=np.int64), rng)
+    else:
+        _, z = sample_population(hp, gi, rng)
     return z[:, 0, :].std(0)
+
+
+class UnitStats:
+    """Accumulates per-unit posterior summaries over cohorts: rank, mean, sd, 90% and 50% bounds."""
+
+    def __init__(self, K: int, N: int, D: int, n_post: int):
+        self.n_post = n_post
+        self.rank = np.zeros((K, N, D), dtype=np.int32)
+        self.mean = np.zeros((K, N, D), dtype=np.float32)
+        self.sd = np.zeros((K, N, D), dtype=np.float32)
+        self.b90 = np.zeros((2, K, N, D), dtype=np.float32)
+        self.b50 = np.zeros((2, K, N, D), dtype=np.float32)
+
+    def add(self, k: int, zs: np.ndarray, z_true: np.ndarray) -> None:
+        self.rank[k] = (zs < z_true[None]).sum(0)
+        self.mean[k], self.sd[k] = zs.mean(0), zs.std(0)
+        self.b90[:, k] = np.percentile(zs, [5, 95], axis=0)
+        self.b50[:, k] = np.percentile(zs, [25, 75], axis=0)
+
+    def rows(self, z_true, valid, group_idx, groups, pnames, prior_sd) -> pd.DataFrame:
+        rows = []
+        for g, grp in [(None, "all")] + list(enumerate(groups)):
+            m = valid if g is None else valid & (group_idx == g)
+            t, mean, sd, r = z_true[m], self.mean[m], self.sd[m], self.rank[m]
+            lo, hi, lo50, hi50 = self.b90[0][m], self.b90[1][m], self.b50[0][m], self.b50[1][m]
+            for d, p in enumerate(pnames):
+                counts = np.histogram(r[:, d], bins=N_BINS, range=(0, self.n_post))[0]
+                exp = len(t) / N_BINS
+                z = (mean[:, d] - t[:, d]) / sd[:, d]
+                rows.append({
+                    "group": grp, "param": p, "n_units": int(len(t)),
+                    "cov90": float(((t[:, d] >= lo[:, d]) & (t[:, d] <= hi[:, d])).mean()),
+                    "cov50": float(((t[:, d] >= lo50[:, d]) & (t[:, d] <= hi50[:, d])).mean()),
+                    "sbc_chi2": float(((counts - exp) ** 2 / exp).sum()),
+                    "contraction": float(1 - np.median(sd[:, d]) / prior_sd[d]),
+                    "r2": float(1 - ((mean[:, d] - t[:, d]) ** 2).mean() / t[:, d].var()),
+                    "zscore_sd": float(z.std()), "mean_z": float(z.mean()),
+                })
+        return pd.DataFrame(rows)
+
+    def save(self, path: str, z_true, group_idx, **extra) -> None:
+        np.savez(path, mean=self.mean, sd=self.sd, rank=self.rank, z=z_true, group_idx=group_idx,
+                 n_post=self.n_post, **extra)
 
 
 def metric_rows(q_true: np.ndarray, q_post: np.ndarray, prior_sd: np.ndarray, names: list[str],
@@ -163,32 +212,30 @@ def main() -> None:
     nets, layout, hp = load_members(run_dirs, dev)
     unit_head = nets[0].unit_head
     print(f"members: {run_dirs} unit_head={unit_head}", flush=True)
-    ref = layout.groups.index(os.environ.get("REF_GROUP", "TD"))
+    ref = layout.groups.index(os.environ.get("REF_GROUP", "WT" if is_animal(layout) else "TD"))
     pnames = list(hp.unit_prior.param_names)
 
     va = load_split(corpus_dir, split)
     K, N = va["group_idx"].shape
     D = hp.d_unit
+    animal = "z_animal" in va
     post = np.empty((n_post, K, hp.d_phi), dtype=np.float32)
     valid = va["group_idx"] != -1                                   # (K, N)
     if unit_head:
-        u_rank = np.zeros((K, N, D), dtype=np.int32)
-        u_mean = np.zeros((K, N, D), dtype=np.float32)
-        u_sd = np.zeros((K, N, D), dtype=np.float32)
-        u_lo = np.zeros((2, K, N, D), dtype=np.float32)
-        u_lo50 = np.zeros((2, K, N, D), dtype=np.float32)
+        units = UnitStats(K, N, D, n_post_unit)
+        if animal:
+            animals = UnitStats(K, va["animal_group_idx"].shape[1], D, n_post_unit)
     for k in range(K):
         idx = np.array([k])
         x = batch_x(va, idx, dev)
-        n_trials, group_idx = batch_design(va, idx, dev)
-        post[:, k] = sample_mixture(nets, x, n_trials, group_idx, n_post)
+        design = batch_design(va, idx, dev)
+        post[:, k] = sample_mixture(nets, x, design, n_post)
         if unit_head:
-            zs = sample_units_mixture(nets, x, n_trials, group_idx, n_post_unit)   # (S, N, D)
-            u_rank[k] = (zs < va["z"][k][None]).sum(0)
-            u_mean[k], u_sd[k] = zs.mean(0), zs.std(0)
-            u_lo[:, k] = np.percentile(zs, [5, 95], axis=0)
-            u_lo50[:, k] = np.percentile(zs, [25, 75], axis=0)
-    group_counts = np.stack([(va["group_idx"] == g).sum(1) for g in range(hp.n_groups)], 1)
+            units.add(k, sample_units_mixture(nets, x, design, n_post_unit), va["z"][k])
+            if animal:
+                animals.add(k, sample_units_mixture(nets, x, design, n_post_unit, "animals"), va["z_animal"][k])
+    count_idx = va["animal_group_idx"] if animal else va["group_idx"]
+    group_counts = np.stack([(count_idx == g).sum(1) for g in range(hp.n_groups)], 1)
 
     q_true, names = quantities(va["phi"], hp, ref)
     q_post, _ = quantities(post, hp, ref)
@@ -239,36 +286,20 @@ def main() -> None:
 
     if not unit_head:
         return
-    z_true = va["z"]
-    zp_sd = unit_prior_sd(hp)
-    rows = []
-    for g, grp in [(None, "all")] + list(enumerate(layout.groups)):
-        m = valid if g is None else valid & (va["group_idx"] == g)
-        t, mean, sd, r = z_true[m], u_mean[m], u_sd[m], u_rank[m]
-        lo, hi, lo50, hi50 = u_lo[0][m], u_lo[1][m], u_lo50[0][m], u_lo50[1][m]
-        for d, p in enumerate(pnames):
-            counts = np.histogram(r[:, d], bins=N_BINS, range=(0, n_post_unit))[0]
-            exp = len(t) / N_BINS
-            z = (mean[:, d] - t[:, d]) / sd[:, d]
-            rows.append({
-                "group": grp, "param": p, "n_units": int(len(t)),
-                "cov90": float(((t[:, d] >= lo[:, d]) & (t[:, d] <= hi[:, d])).mean()),
-                "cov50": float(((t[:, d] >= lo50[:, d]) & (t[:, d] <= hi50[:, d])).mean()),
-                "sbc_chi2": float(((counts - exp) ** 2 / exp).sum()),
-                "contraction": float(1 - np.median(sd[:, d]) / zp_sd[d]),
-                "r2": float(1 - ((mean[:, d] - t[:, d]) ** 2).mean() / t[:, d].var()),
-                "zscore_sd": float(z.std()), "mean_z": float(z.mean()),
-            })
-    du = pd.DataFrame(rows)
-    du.to_csv(os.path.join(out_dir, "metrics_units.csv"), index=False)
-    np.savez(os.path.join(out_dir, f"posterior_units_{split}.npz"), mean=u_mean, sd=u_sd, rank=u_rank,
-             z=z_true, group_idx=va["group_idx"], n_trials=va["n_trials"], n_post=n_post_unit)
-    with pd.option_context("display.width", 200, "display.max_rows", 200):
-        print(f"\nunit-level posteriors ({int(valid.sum())} units):\n{du.round(3).to_string(index=False)}")
-    r_all = u_rank[valid]
-    plot_grid(pnames, lambda ax, d: (ax.hist(r_all[:, d], bins=N_BINS, range=(0, n_post_unit), color="0.4"),
-                                     ax.axhline(len(r_all) / N_BINS, color="k", lw=0.8)),
-              os.path.join(out_dir, "ranks_units.png"))
+    levels = [("units", units, va["z"], valid, va["group_idx"])]
+    if animal:
+        levels.append(("animals", animals, va["z_animal"], va["animal_group_idx"] != -1, va["animal_group_idx"]))
+    for level, st, z_true, m_valid, gidx in levels:
+        du = st.rows(z_true, m_valid, gidx, layout.groups, pnames, unit_prior_sd(hp, level=level))
+        du.to_csv(os.path.join(out_dir, f"metrics_{level}.csv"), index=False)
+        st.save(os.path.join(out_dir, f"posterior_{level}_{split}.npz"), z_true, gidx,
+                **({"n_trials": va["n_trials"]} if level == "units" else {}))
+        with pd.option_context("display.width", 200, "display.max_rows", 200):
+            print(f"\n{level}-level posteriors ({int(m_valid.sum())} {level}):\n{du.round(3).to_string(index=False)}")
+        r_all = st.rank[m_valid]
+        plot_grid(pnames, lambda ax, d: (ax.hist(r_all[:, d], bins=N_BINS, range=(0, n_post_unit), color="0.4"),
+                                         ax.axhline(len(r_all) / N_BINS, color="k", lw=0.8)),
+                  os.path.join(out_dir, f"ranks_{level}.png"))
 
 
 if __name__ == "__main__":

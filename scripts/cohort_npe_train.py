@@ -34,11 +34,13 @@ import torch
 from sbi_for_diffusion_models.data_simulator import trial_feature_dim
 from sbi_for_diffusion_models.models.rt_choice_model import max_num_pulses
 from sbi_for_diffusion_models.cohort_npe import (
-    CohortDesign, CohortEmbedding, CohortHyperprior, CohortNPE, DesignSampler, stack_designs,
-    unpack_x_torch,
+    AnimalCohortDesign, AnimalCohortEmbedding, AnimalCohortNPE, CohortDesign, CohortEmbedding,
+    CohortHyperprior, CohortNPE, DesignSampler, stack_animal_designs, stack_designs, unpack_x_torch,
 )
 
 PACKED = ("x_rt", "x_cat", "x_pulse")
+ANIMAL_KEYS = ("n_animals", "animal_group_idx", "n_sessions", "session_animal_idx", "n_trials", "z_animal")
+PAD_FILL = {"group_idx": -1, "animal_group_idx": -1, "session_animal_idx": -1}
 
 
 def read_meta(corpus_dir: str) -> dict:
@@ -46,10 +48,16 @@ def read_meta(corpus_dir: str) -> dict:
         return json.load(f)
 
 
-def layout_from_meta(meta: dict) -> CohortDesign | DesignSampler:
+def layout_from_meta(meta: dict) -> CohortDesign | DesignSampler | AnimalCohortDesign:
     if "design" in meta:
+        if "animals" in meta["design"]:
+            return AnimalCohortDesign.from_dict(meta["design"])
         return CohortDesign.from_dict(meta["design"])
     return DesignSampler.from_dict(meta["design_sampler"])
+
+
+def is_animal(layout) -> bool:
+    return isinstance(layout, AnimalCohortDesign)
 
 
 def split_files(corpus_dir: str, kind: str) -> list[str]:
@@ -76,7 +84,13 @@ def _one_file(p, meta: dict) -> dict[str, np.ndarray]:
     else:
         out.update({k: p[k] for k in PACKED})
         out["n_pulses"] = int(p["n_pulses"])
-    if "n_units" in p:
+    if "session_animal_idx" in p:
+        out.update({k: p[k] for k in ANIMAL_KEYS})
+        sai, agi = out["session_animal_idx"].astype(np.int64), out["animal_group_idx"].astype(np.int64)
+        valid = sai != -1
+        g = np.take_along_axis(agi, np.where(valid, sai, 0), 1)
+        out["group_idx"] = np.where(valid, g, -1).astype(np.int8)
+    elif "n_units" in p:
         out.update({k: p[k] for k in ("n_units", "group_idx", "n_trials")})
     else:
         out.update(stack_designs([layout_from_meta(meta)] * len(out["phi"])))
@@ -85,16 +99,15 @@ def _one_file(p, meta: dict) -> dict[str, np.ndarray]:
 
 def load_files(files, meta: dict) -> dict[str, np.ndarray]:
     parts = [_one_file(np.load(f), meta) for f in files]
-    n_max = max(q["group_idx"].shape[1] for q in parts)
-    fill = {"group_idx": -1}
     out = {}
     for k in parts[0]:
         if k == "n_pulses":
             out[k] = parts[0][k]
-        elif k in ("phi", "n_units"):
+        elif parts[0][k].ndim < 2 or k == "phi":
             out[k] = np.concatenate([q[k] for q in parts])
         else:
-            out[k] = np.concatenate([_pad_units(q[k], n_max, fill.get(k, 0)) for q in parts])
+            n_max = max(q[k].shape[1] for q in parts)
+            out[k] = np.concatenate([_pad_units(q[k], n_max, PAD_FILL.get(k, 0)) for q in parts])
     return out
 
 
@@ -112,21 +125,31 @@ def batch_x(d: dict, idx, dev) -> torch.Tensor:
     return unpack_x_torch(*(torch.as_tensor(d[k][idx], device=dev) for k in PACKED), d["n_pulses"])
 
 
-def batch_design(d: dict, idx, dev) -> tuple[torch.Tensor, torch.Tensor]:
-    """(n_trials (B, N), group_idx (B, N)) long tensors for cohorts `idx`."""
-    return (torch.as_tensor(d["n_trials"][idx].astype(np.int64), device=dev),
-            torch.as_tensor(d["group_idx"][idx].astype(np.int64), device=dev))
+def batch_design(d: dict, idx, dev) -> tuple[torch.Tensor, ...]:
+    """Long tensors for cohorts `idx`: (n_trials, group_idx), or for animal corpora
+    (n_trials, session_animal_idx, animal_group_idx)."""
+    keys = ("n_trials", "session_animal_idx", "animal_group_idx") if "session_animal_idx" in d else ("n_trials", "group_idx")
+    return tuple(torch.as_tensor(d[k][idx].astype(np.int64), device=dev) for k in keys)
 
 
-def build(meta: dict, device, unit_head: bool = False) -> tuple[CohortNPE, CohortDesign | DesignSampler, CohortHyperprior]:
+def build(meta: dict, device, unit_head: bool = False):
+    """-> (net, layout, hp); layout is a CohortDesign, DesignSampler or AnimalCohortDesign."""
     layout = layout_from_meta(meta)
+    if "n_pulses" in meta and int(meta["n_pulses"]) != max_num_pulses():
+        raise SystemExit(f"corpus has P={meta['n_pulses']} but SPECIES gives P={max_num_pulses()}")
     hp = CohortHyperprior.for_model(meta["model_name"], layout.groups, **meta["hyperprior"])
-    n_ref = layout.n_units if isinstance(layout, CohortDesign) else layout.n_ref
-    emb = CohortEmbedding(trial_dim=trial_feature_dim(max_num_pulses(), ar=True),
-                          n_groups=layout.n_groups, d_unit=hp.d_unit,
-                          t_ref=layout.t_sim, n_ref=n_ref)
-    net = CohortNPE(emb, d_phi=hp.d_phi, phi_loc=hp.phi_loc(), phi_scale=hp.phi_scale(),
-                    unit_head=unit_head, z_loc=hp.unit_prior.loc_arr, z_scale=hp.unit_prior.scale_arr)
+    trial_dim = trial_feature_dim(max_num_pulses(), ar=True)
+    head = dict(unit_head=unit_head, z_loc=hp.unit_prior.loc_arr, z_scale=hp.unit_prior.scale_arr)
+    if is_animal(layout):
+        emb = AnimalCohortEmbedding(trial_dim=trial_dim, n_groups=layout.n_groups, d_unit=hp.d_unit,
+                                    t_ref=layout.t_sim, s_ref=int(np.median(layout.sessions_per_animal())),
+                                    a_ref=layout.n_animals)
+        net = AnimalCohortNPE(emb, d_phi=hp.d_phi, phi_loc=hp.phi_loc(), phi_scale=hp.phi_scale(), **head)
+    else:
+        n_ref = layout.n_units if isinstance(layout, CohortDesign) else layout.n_ref
+        emb = CohortEmbedding(trial_dim=trial_dim, n_groups=layout.n_groups, d_unit=hp.d_unit,
+                              t_ref=layout.t_sim, n_ref=n_ref)
+        net = CohortNPE(emb, d_phi=hp.d_phi, phi_loc=hp.phi_loc(), phi_scale=hp.phi_scale(), **head)
     return net.to(device), layout, hp
 
 
@@ -159,12 +182,15 @@ def main() -> None:
     print(f"train: {len(tr_files)} chunks (streamed, buffer {buffer_chunks})", flush=True)
 
     def run(d, idx):
+        """-> (flow, aux, unit[, animal]) mean NLLs for cohorts `idx`."""
         x = batch_x(d, idx, dev)
-        n_trials, group_idx = batch_design(d, idx, dev)
+        design = batch_design(d, idx, dev)
         phi = torch.as_tensor(d["phi"][idx], device=dev)
         z_std = torch.as_tensor(hp.standardize_units(d["z"][idx]), device=dev, dtype=torch.float32)
-        flow_nll, aux_nll, unit_nll = net.losses(x, n_trials, group_idx, phi, z_std)
-        return flow_nll.mean(), aux_nll.mean(), unit_nll.mean()
+        extra = {}
+        if "z_animal" in d:
+            extra["z_animal_std"] = torch.as_tensor(hp.standardize_units(d["z_animal"][idx]), device=dev, dtype=torch.float32)
+        return tuple(t.mean() for t in net.losses(x, *design, phi, z_std, **extra))
 
     opt = torch.optim.AdamW(net.parameters(), lr=lr, weight_decay=wd)
     if lr_schedule == "cosine":
@@ -191,34 +217,41 @@ def main() -> None:
     for epoch in range(start, max_epochs):
         t0 = time.time()
         net.train()
-        tr_f = tr_a = tr_u = 0.0
+        tr = None
         n_steps = 0
         order = rng.permutation(len(tr_files))
         for c in range(0, len(order), buffer_chunks):
             buf = load_files([tr_files[i] for i in order[c:c + buffer_chunks]], meta)
             perm = rng.permutation(buf["phi"].shape[0])
             for i in range(0, len(perm) - batch + 1, batch):
-                f, a, u = run(buf, np.sort(perm[i:i + batch]))
-                loss = f + aux_w * a + unit_w * u
+                parts = run(buf, np.sort(perm[i:i + batch]))
+                loss = parts[0] + aux_w * parts[1] + unit_w * sum(parts[2:])
                 opt.zero_grad()
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(net.parameters(), 5.0)
                 opt.step()
-                tr_f += f.item(); tr_a += a.item(); tr_u += u.item(); n_steps += 1
+                vals = np.array([t.item() for t in parts])
+                tr = vals if tr is None else tr + vals
+                n_steps += 1
         lr_epoch = opt.param_groups[0]["lr"]
         if sched is not None:
             sched.step()
         net.eval()
-        va_f = va_a = va_u = 0.0
+        vl = np.zeros(len(tr))
         with torch.no_grad():
             for i in range(0, n_va, batch):
-                f, a, u = run(va, np.arange(i, min(i + batch, n_va)))
+                parts = run(va, np.arange(i, min(i + batch, n_va)))
                 w = min(batch, n_va - i) / n_va
-                va_f += f.item() * w; va_a += a.item() * w; va_u += u.item() * w
-        row = {"epoch": epoch, "train_flow": tr_f / n_steps, "train_aux": tr_a / n_steps,
-               "val_flow": va_f, "val_aux": va_a, "lr": lr_epoch, "sec": time.time() - t0}
-        if unit_head:
-            row.update({"train_unit": tr_u / n_steps, "val_unit": va_u})
+                vl += np.array([t.item() for t in parts]) * w
+        tr = tr / n_steps
+        va_f = float(vl[0])
+        names = ["flow", "aux", "unit", "animal"][:len(tr)]
+        if not unit_head:
+            names = names[:2]
+        row = {"epoch": epoch}
+        row.update({f"train_{n}": float(tr[j]) for j, n in enumerate(names)})
+        row.update({f"val_{n}": float(vl[j]) for j, n in enumerate(names)})
+        row.update({"lr": lr_epoch, "sec": time.time() - t0})
         hist.append(row)
         print(json.dumps({k: round(v, 4) for k, v in row.items()}), flush=True)
         with open(os.path.join(out_dir, "history.json"), "w") as f:

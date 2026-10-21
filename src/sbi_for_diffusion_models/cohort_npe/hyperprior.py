@@ -7,6 +7,12 @@ For unit parameter d with v2 prior N(loc_d, scale_d) in unconstrained space:
 phi = [m (G*D, group-major), s (D)].
 `overrides` replaces, per unit parameter, the m prior N(0, MU_SD) with N(mu_loc, mu_sd) and the
 s prior with N(sigma_log_loc, sigma_log_sd).
+
+With `session_level`, units are sessions nested in animals:
+  z_animal[a, d]  ~ N(mu[group(a), d], sigma_d)
+  z[i, d]         = z_animal[animal(i), d] + sigma_session_d * t_i,  t_i ~ StudentT(session_df) or N(0, 1)
+  sigma_session_d = scale_d * exp(s_session_d),  s_session_d ~ N(log SIGMA_MEDIAN_FRAC, SIGMA_LOG_SD)
+phi = [m (G*D), s (D), s_session (D)].
 """
 from __future__ import annotations
 
@@ -38,6 +44,8 @@ class CohortHyperprior:
     sigma_median_frac: float = SIGMA_MEDIAN_FRAC
     sigma_log_sd: float = SIGMA_LOG_SD
     overrides: tuple[tuple[str, float, float, float, float], ...] = ()
+    session_level: bool = False
+    session_df: float | None = 4.0
 
     @classmethod
     def for_model(cls, model_name: str, groups: tuple[str, ...], **kw) -> "CohortHyperprior":
@@ -64,19 +72,32 @@ class CohortHyperprior:
 
     @property
     def d_phi(self) -> int:
-        return (self.n_groups + 1) * self.d_unit
+        return (self.n_groups + 1 + int(self.session_level)) * self.d_unit
 
     def phi_names(self) -> list[str]:
         names = [f"mu[{g}].{p}" for g in self.groups for p in self.unit_prior.param_names]
-        return names + [f"log_sigma.{p}" for p in self.unit_prior.param_names]
+        names += [f"log_sigma.{p}" for p in self.unit_prior.param_names]
+        if self.session_level:
+            names += [f"log_sigma_session.{p}" for p in self.unit_prior.param_names]
+        return names
+
+    def _session_prior(self) -> tuple[np.ndarray, np.ndarray]:
+        D = self.d_unit
+        return np.full(D, math.log(self.sigma_median_frac)), np.full(D, self.sigma_log_sd)
 
     def phi_loc(self) -> np.ndarray:
         mu_loc, _, s_loc, _ = self._per_param()
-        return np.concatenate([np.tile(mu_loc, self.n_groups), s_loc])
+        parts = [np.tile(mu_loc, self.n_groups), s_loc]
+        if self.session_level:
+            parts.append(self._session_prior()[0])
+        return np.concatenate(parts)
 
     def phi_scale(self) -> np.ndarray:
         _, mu_sd, _, s_sd = self._per_param()
-        return np.concatenate([np.tile(mu_sd, self.n_groups), s_sd])
+        parts = [np.tile(mu_sd, self.n_groups), s_sd]
+        if self.session_level:
+            parts.append(self._session_prior()[1])
+        return np.concatenate(parts)
 
     def torch_prior(self, device="cpu") -> torch.distributions.Distribution:
         loc = torch.as_tensor(self.phi_loc(), dtype=torch.float32, device=device)
@@ -92,8 +113,16 @@ class CohortHyperprior:
         K, G, D = phi.shape[0], self.n_groups, self.d_unit
         loc, scale = self.unit_prior.loc_arr, self.unit_prior.scale_arr
         m = phi[:, : G * D].reshape(K, G, D)
-        s = phi[:, G * D:]
+        s = phi[:, G * D: (G + 1) * D]
         return loc + scale * m, scale * np.exp(s)
+
+    def split_session(self, phi: np.ndarray) -> np.ndarray:
+        """phi (K, d_phi) -> sigma_session (K, D) in unconstrained units."""
+        if not self.session_level:
+            raise ValueError("hyperprior has no session level")
+        phi = np.atleast_2d(phi)
+        G, D = self.n_groups, self.d_unit
+        return self.unit_prior.scale_arr * np.exp(phi[:, (G + 1) * D: (G + 2) * D])
 
     def standardize_units(self, z: np.ndarray) -> np.ndarray:
         return (z - self.unit_prior.loc_arr) / self.unit_prior.scale_arr

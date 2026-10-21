@@ -12,6 +12,7 @@ from ..model_specs import select_model, simulation_overrides_for
 from ..models.rt_choice_model import max_num_pulses
 from ..run_config import RUN_CONFIG_PARAMS
 from .design import PAD_GROUP, CohortDesign, stack_designs
+from .design_animal import PAD_ANIMAL, AnimalCohortDesign, stack_animal_designs
 from .hyperprior import CohortHyperprior
 
 
@@ -31,6 +32,101 @@ def sample_population(
     return phi, np.where(valid[..., None], z, 0.0)
 
 
+def sample_population_animal(
+    hp: CohortHyperprior, animal_group_idx: np.ndarray, session_animal_idx: np.ndarray,
+    rng: np.random.Generator, phi: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """animal_group_idx (K, A), session_animal_idx (K, S) -> phi (K, d_phi), z_animal (K, A, D),
+    z (K, S, D) per session; zero on padding."""
+    phi, z_animal = sample_population(hp, animal_group_idx, rng, phi)
+    sigma_s = hp.split_session(phi)                                 # (K, D)
+    session_animal_idx = np.asarray(session_animal_idx)
+    valid = session_animal_idx != PAD_ANIMAL
+    a = np.where(valid, session_animal_idx, 0)
+    shape = session_animal_idx.shape + (hp.d_unit,)
+    if hp.session_df is None:
+        t = rng.standard_normal(shape)
+    else:
+        t = rng.standard_t(hp.session_df, shape)
+    z = np.take_along_axis(z_animal, a[..., None].repeat(hp.d_unit, -1), 1) + sigma_s[:, None, :] * t
+    return phi, z_animal, np.where(valid[..., None], z, 0.0)
+
+
+def _simulate_units(
+    model_name: str, theta: np.ndarray, n_trials: np.ndarray, T: int, *, rng: np.random.Generator,
+    device: torch.device, t_bucket: int | None, p_success=None,
+) -> tuple[np.ndarray, int]:
+    """theta (M, D) constrained, n_trials (M,) -> x (M, T, F) float16, zero past n_trials; returns (x, F)."""
+    sim_fn, _prior, _names, _tag, ar = select_model(model_name)
+    if not ar:
+        raise ValueError(f"{model_name} is not an AR model")
+    ov = simulation_overrides_for(model_name)
+    cfg = RUN_CONFIG_PARAMS
+    P = max_num_pulses()
+    F = trial_feature_dim(P, ar=True)
+    step = T if t_bucket is None else int(t_bucket)
+    t_run = np.minimum(-(-n_trials // step) * step, T)
+    x = np.zeros((len(theta), T, F), dtype=np.float16)
+    for t_b in np.unique(t_run):
+        sel = np.flatnonzero(t_run == t_b)
+        _, xb = simulate_training_sessions_ar(
+            None,
+            num_sessions=len(sel),
+            num_trials=int(t_b),
+            simulate_batch_fn=sim_fn,
+            device=device,
+            mu_sensory=float(cfg.MU_SENSORY),
+            p_success=cfg.P_SUCCESS_TRAIN_VALUES if p_success is None else p_success,
+            P=P,
+            log_rt=bool(cfg.LOG_RT_MANUALLY),
+            seed=int(rng.integers(2**31)),
+            theta=torch.as_tensor(theta[sel], dtype=torch.float32),
+            warn_on_timeouts=False,
+            pulse_generator_fn=ov.get("pulse_generator_fn"),
+            p_success_per_trial_fn=ov.get("p_success_per_trial_fn"),
+        )
+        x[sel, :t_b] = xb.reshape(len(sel), t_b, F).cpu().numpy()
+    keep = np.arange(T)[None, :] < n_trials[:, None]
+    return np.where(keep[..., None], x, 0.0), F
+
+
+@torch.no_grad()
+def simulate_animal_cohorts(
+    model_name: str,
+    hp: CohortHyperprior,
+    designs: AnimalCohortDesign | Sequence[AnimalCohortDesign],
+    n_cohorts: int,
+    *,
+    seed: int,
+    p_success: float,
+    device: torch.device = torch.device("cpu"),
+    phi: np.ndarray | None = None,
+    t_bucket: int | None = 64,
+) -> dict[str, np.ndarray]:
+    """Three-level cohorts: x is (K, S_max, t_sim, trial_dim) over sessions; `z` is per session,
+    `z_animal` per animal. All sessions share `p_success`."""
+    K = int(n_cohorts)
+    if isinstance(designs, AnimalCohortDesign):
+        designs = [designs] * K
+    if len(designs) != K:
+        raise ValueError(f"{len(designs)} designs for {K} cohorts")
+    T = designs[0].t_sim
+    if any(d.t_sim != T for d in designs):
+        raise ValueError("all designs must share t_sim")
+    layout = stack_animal_designs(designs)
+    rng = np.random.default_rng(seed)
+    phi, z_animal, z = sample_population_animal(hp, layout["animal_group_idx"], layout["session_animal_idx"], rng, phi)
+    valid = layout["session_animal_idx"] != PAD_ANIMAL                 # (K, S)
+    theta = to_constrained(z[valid], hp.unit_prior.kinds)
+    n_trials = layout["n_trials"].astype(np.int64)
+    x_valid, F = _simulate_units(model_name, theta, n_trials[valid], T, rng=rng, device=device,
+                                 t_bucket=t_bucket, p_success=float(p_success))
+    x = np.zeros(valid.shape + (T, F), dtype=np.float16)
+    x[valid] = x_valid
+    return {"phi": phi.astype(np.float32), "z": z.astype(np.float32),
+            "z_animal": z_animal.astype(np.float32), "x": x, **layout}
+
+
 @torch.no_grad()
 def simulate_cohorts(
     model_name: str,
@@ -47,13 +143,6 @@ def simulate_cohorts(
     n_trials and past each cohort's n_units. Units are simulated in buckets of their trial count
     rounded up to a multiple of `t_bucket` (None: every unit runs the full t_sim).
     """
-    sim_fn, _prior, _names, _tag, ar = select_model(model_name)
-    if not ar:
-        raise ValueError(f"{model_name} is not an AR model")
-    ov = simulation_overrides_for(model_name)
-    cfg = RUN_CONFIG_PARAMS
-    P = max_num_pulses()
-    F = trial_feature_dim(P, ar=True)
     K = int(n_cohorts)
     if isinstance(designs, CohortDesign):
         designs = [designs] * K
@@ -63,38 +152,12 @@ def simulate_cohorts(
     if any(d.t_sim != T for d in designs):
         raise ValueError("all designs must share t_sim")
     layout = stack_designs(designs)
-    N = layout["group_idx"].shape[1]
-
     rng = np.random.default_rng(seed)
     phi, z = sample_population(hp, layout["group_idx"], rng, phi)
     valid = layout["group_idx"] != PAD_GROUP                       # (K, N)
-    n_trials = layout["n_trials"].astype(np.int64)
     theta = to_constrained(z[valid], hp.unit_prior.kinds)          # (M, D) over valid units
-    nt_valid = n_trials[valid]
-    step = T if t_bucket is None else int(t_bucket)
-    t_run = np.minimum(-(-nt_valid // step) * step, T)
-
-    x = np.zeros((K, N, T, F), dtype=np.float16)
-    x_valid = np.zeros((valid.sum(), T, F), dtype=np.float16)
-    for t_b in np.unique(t_run):
-        sel = np.flatnonzero(t_run == t_b)
-        _, xb = simulate_training_sessions_ar(
-            None,
-            num_sessions=len(sel),
-            num_trials=int(t_b),
-            simulate_batch_fn=sim_fn,
-            device=device,
-            mu_sensory=float(cfg.MU_SENSORY),
-            p_success=cfg.P_SUCCESS_TRAIN_VALUES,
-            P=P,
-            log_rt=bool(cfg.LOG_RT_MANUALLY),
-            seed=int(rng.integers(2**31)),
-            theta=torch.as_tensor(theta[sel], dtype=torch.float32),
-            warn_on_timeouts=False,
-            pulse_generator_fn=ov.get("pulse_generator_fn"),
-            p_success_per_trial_fn=ov.get("p_success_per_trial_fn"),
-        )
-        x_valid[sel, :t_b] = xb.reshape(len(sel), t_b, F).cpu().numpy()
-    keep = np.arange(T)[None, :] < nt_valid[:, None]
-    x[valid] = np.where(keep[..., None], x_valid, 0.0)
+    n_trials = layout["n_trials"].astype(np.int64)
+    x_valid, F = _simulate_units(model_name, theta, n_trials[valid], T, rng=rng, device=device, t_bucket=t_bucket)
+    x = np.zeros(valid.shape + (T, F), dtype=np.float16)
+    x[valid] = x_valid
     return {"phi": phi.astype(np.float32), "z": z.astype(np.float32), "x": x, **layout}

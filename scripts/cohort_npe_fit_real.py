@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""Fit a (possibly ensembled) cohort NPE to the real human cohort.
+"""Fit a (possibly ensembled) cohort NPE to the real cohort (humans, or mice for animal networks).
 
 Builds the observed cohort, samples p(phi | cohort), and writes posterior draws for the local
 calibration check (KIND=local simulations). A network trained on a fixed design requires the
@@ -9,7 +9,7 @@ inside its training ranges (DESIGN_CSV gives the subjects).
 Env vars:
   RUN_DIR      output location (default cohort_npe_runs/run100k); writes real/
   RUN_DIRS     colon-separated member runs (default RUN_DIR alone)
-  DATA_PATH    default human_cohort_geode_171.csv
+  DATA_PATH    default human_cohort_geode_171.csv; animal networks default to the corpus design_csv
   DESIGN_CSV   stage-1 all_subjects.csv naming the real subjects (random-design networks only;
                default group_outputs_humans_geode171/all_subjects.csv)
   CORPUS_DIR   default cohort_corpus/lapse_noleak_ar_human_v2 (for the x sanity check)
@@ -30,12 +30,14 @@ import torch
 
 sys.path.insert(0, os.path.dirname(__file__))
 from cohort_npe_eval import load_members, quantities, sample_mixture, sample_units_mixture  # noqa: E402
-from cohort_npe_train import batch_x, load_files, read_meta, split_files  # noqa: E402
+from cohort_npe_train import batch_x, is_animal, load_files, read_meta, split_files  # noqa: E402
 
-from sbi_for_diffusion_models.cohort_npe import CohortDesign, design_from_fit_csv  # noqa: E402
+from sbi_for_diffusion_models.cohort_npe import AnimalCohortDesign, CohortDesign, design_from_fit_csv  # noqa: E402
+from sbi_for_diffusion_models.cohort_npe.design_animal import SESSION_SEP  # noqa: E402
 from sbi_for_diffusion_models.data_simulator import trial_feature_dim  # noqa: E402
 from sbi_for_diffusion_models.hierarchical.transforms import to_constrained  # noqa: E402
 from sbi_for_diffusion_models.load_human import load_human_sessions  # noqa: E402
+from sbi_for_diffusion_models.load_mouse import load_mouse_sessions  # noqa: E402
 from sbi_for_diffusion_models.models.rt_choice_model import max_num_pulses  # noqa: E402
 from sbi_for_diffusion_models.provenance import file_provenance  # noqa: E402
 
@@ -55,8 +57,26 @@ def observed_cohort(design, data_path: str) -> np.ndarray:
     return x
 
 
-def real_design(layout, design_csv: str) -> CohortDesign:
-    if isinstance(layout, CohortDesign):
+def observed_animal_cohort(design: AnimalCohortDesign, data_path: str, stage: str) -> np.ndarray:
+    """(1, S, t_sim, F) float32 over the design's sessions, zero-padded."""
+    F = trial_feature_dim(max_num_pulses(), ar=True)
+    x = np.zeros((1, design.n_sessions, design.t_sim, F), dtype=np.float32)
+    by_animal: dict[str, dict[str, np.ndarray]] = {}
+    for i, sid in enumerate(design.sessions):
+        animal, sess_dt = sid.split(SESSION_SEP, 1)
+        if animal not in by_animal:
+            sessions, meta = load_mouse_sessions(data_path, animal, stage, autoregressive=True)
+            by_animal[animal] = {str(m["session_datetime"]): s.numpy().reshape(-1, F) for s, m in zip(sessions, meta)}
+        xs = by_animal[animal][sess_dt]
+        n = min(len(xs), design.t_sim)
+        if n != design.n_trials[i]:
+            raise SystemExit(f"{sid}: {n} trials, design expects {design.n_trials[i]}")
+        x[0, i, :n] = xs[:n]
+    return x
+
+
+def real_design(layout, design_csv: str):
+    if isinstance(layout, (CohortDesign, AnimalCohortDesign)):
         return layout
     design = design_from_fit_csv(design_csv, groups=layout.groups, t_sim=layout.t_sim)
     outside = layout.contains(design)
@@ -79,10 +99,21 @@ def main() -> None:
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     nets, layout, hp = load_members(run_dirs, dev)
+    meta = read_meta(corpus_dir)
     design = real_design(layout, design_csv)
+    animal = is_animal(layout)
     print(f"real cohort {design.group_counts()} (training layout: {type(layout).__name__})", flush=True)
-    ref = design.groups.index(os.environ.get("REF_GROUP", "TD"))
-    x = observed_cohort(design, data_path)
+    ref = design.groups.index(os.environ.get("REF_GROUP", "WT" if animal else "TD"))
+    if animal:
+        data_path = os.environ.get("DATA_PATH", meta["design_csv"])
+        x = observed_animal_cohort(design, data_path, meta["stage"])
+        design_t = tuple(torch.as_tensor(a, device=dev)[None] for a in
+                         (design.n_trials, design.session_animal_idx, design.animal_group_idx))
+        unit_ids, unit_groups = design.sessions, [design.groups[g] for g in design.animal_group_idx[design.session_animal_idx]]
+    else:
+        x = observed_cohort(design, data_path)
+        design_t = tuple(torch.as_tensor(a, device=dev)[None] for a in (design.n_trials, design.group_idx))
+        unit_ids, unit_groups = design.subjects, [design.groups[g] for g in design.group_idx]
 
     va = load_files(split_files(corpus_dir, "val")[:1], read_meta(corpus_dir))
     va_x = batch_x(va, np.arange(va["phi"].shape[0]), torch.device("cpu")).numpy()
@@ -93,9 +124,7 @@ def main() -> None:
         print(f"  {name:13s} real mean {x[0][keep][:, j].mean():+.3f} sd {x[0][keep][:, j].std():.3f} | "
               f"sim mean {sim.mean():+.3f} sd {sim.std():.3f}", flush=True)
 
-    n_trials = torch.as_tensor(design.n_trials, device=dev)[None]
-    group_idx = torch.as_tensor(design.group_idx, device=dev)[None]
-    post = sample_mixture(nets, torch.as_tensor(x, device=dev), n_trials, group_idx, n_post)
+    post = sample_mixture(nets, torch.as_tensor(x, device=dev), design_t, n_post)
 
     q, names = quantities(post, hp, ref)
     rows = []
@@ -125,7 +154,7 @@ def main() -> None:
     with open(os.path.join(out_dir, "manifest.json"), "w") as f:
         json.dump({"run_dirs": run_dirs, "inputs": [file_provenance(data_path, role="trials_csv")],
                    "groups": design.group_counts(), "training_layout": type(layout).__name__,
-                   "n_post": n_post, "n_local": n_local}, f, indent=1)
+                   "n_units": len(unit_ids), "n_post": n_post, "n_local": n_local}, f, indent=1)
 
     with pd.option_context("display.width", 200, "display.max_rows", 200):
         print(summ.round(3).to_string(index=False))
@@ -133,19 +162,22 @@ def main() -> None:
 
     if not nets[0].unit_head:
         return
-    zs = sample_units_mixture(nets, torch.as_tensor(x, device=dev), n_trials, group_idx, n_post_unit)
-    np.savez(os.path.join(out_dir, "posterior_units_real.npz"), z=zs, subjects=np.array(design.subjects),
-             group_idx=design.group_idx, n_trials=design.n_trials)
-    rows = []
-    for i, subj in enumerate(design.subjects):
-        theta = to_constrained(zs[:, i, :], hp.unit_prior.kinds)
-        for d, p in enumerate(hp.unit_prior.param_names):
-            lo, med, hi = np.percentile(theta[:, d], [5, 50, 95])
-            rows.append({"subject": subj, "group": design.groups[design.group_idx[i]],
-                         "n_trials": int(design.n_trials[i]), "param": p,
-                         "median": med, "q05": lo, "q95": hi})
-    pd.DataFrame(rows).to_csv(os.path.join(out_dir, "unit_posterior.csv"), index=False)
-    print(f"wrote per-subject posteriors for {design.n_units} subjects", flush=True)
+    levels = [("units", "unit", unit_ids, unit_groups, design.n_trials)]
+    if animal:
+        levels.append(("animals", "animal", design.animals, [design.groups[g] for g in design.animal_group_idx], None))
+    xt = torch.as_tensor(x, device=dev)
+    for level, name, ids, grps, nt in levels:
+        zs = sample_units_mixture(nets, xt, design_t, n_post_unit, level)
+        np.savez(os.path.join(out_dir, f"posterior_{level}_real.npz"), z=zs, ids=np.array(ids), groups=np.array(grps))
+        rows = []
+        for i, uid in enumerate(ids):
+            theta = to_constrained(zs[:, i, :], hp.unit_prior.kinds)
+            for d, p in enumerate(hp.unit_prior.param_names):
+                lo, med, hi = np.percentile(theta[:, d], [5, 50, 95])
+                rows.append({name: uid, "group": grps[i], **({"n_trials": int(nt[i])} if nt is not None else {}),
+                             "param": p, "median": med, "q05": lo, "q95": hi})
+        pd.DataFrame(rows).to_csv(os.path.join(out_dir, f"{name}_posterior.csv"), index=False)
+        print(f"wrote per-{name} posteriors for {len(ids)} {level}", flush=True)
 
 
 if __name__ == "__main__":
