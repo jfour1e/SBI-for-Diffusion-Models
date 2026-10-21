@@ -30,6 +30,7 @@ Env vars:
   HYPERPRIOR    preset name in HYPERPRIOR_PRESETS (default default)
   X_STORAGE     fp16 (one `x` array) | split (`x_rt` float16 + `x_int` int8) | packed
                 (`x_rt` float16 + `x_cat` int8 + 2-bit `x_pulse`); split and packed are lossless
+  COMPRESS      1 = write the chunk with np.savez_compressed (default 1)
 """
 from __future__ import annotations
 
@@ -153,7 +154,8 @@ def main() -> None:
         out["x_rt"], out["x_int"] = x[..., 0], x[..., 1:].astype(np.int8)
     elif storage == "packed":
         out.update(pack_x(out.pop("x")))
-    np.savez(path, **out, seed=seed)
+    save = np.savez_compressed if os.environ.get("COMPRESS", "1") == "1" else np.savez
+    save(path, **out, seed=seed)
     print(f"[done] {path}  {(time.time() - t0) / 60:.1f} min  storage={storage}", flush=True)
 
 
