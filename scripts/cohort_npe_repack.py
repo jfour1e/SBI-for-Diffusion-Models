@@ -1,10 +1,11 @@
 """Rewrite cohort corpus chunks to packed, compressed storage in place.
 
-  python scripts/cohort_npe_repack.py CORPUS_DIR [--shard i/n] [--out DIR] [--no-compress]
+  python scripts/cohort_npe_repack.py CORPUS_DIR [--shard i/n] [--out DIR] [--no-compress] [--verify]
 
 Each chunk is read, packed with `pack_x` (verified to unpack exactly) and written with
 np.savez_compressed to a temp file beside the target, then atomically renamed. Chunks that are
-already packed and compressed are skipped. --out writes to another directory instead (dry run).
+already packed and compressed are skipped. --out writes to another directory instead (dry run). --verify only loads every chunk of the
+shard and checks keys and cohort counts, exiting nonzero on any unreadable file.
 """
 from __future__ import annotations
 
@@ -60,9 +61,26 @@ def main() -> None:
     ap.add_argument("--shard", default="0/1")
     ap.add_argument("--out", default=None)
     ap.add_argument("--no-compress", action="store_true")
+    ap.add_argument("--verify", action="store_true")
     a = ap.parse_args()
     i, n = (int(s) for s in a.shard.split("/"))
-    files = sorted(glob.glob(os.path.join(a.corpus_dir, "*.npz")))[i::n]
+    files = sorted(f for f in glob.glob(os.path.join(a.corpus_dir, "*.npz")) if not f.endswith(".tmp.npz"))[i::n]
+    if a.verify:
+        bad, keys = 0, None
+        for f in files:
+            try:
+                with np.load(f) as p:
+                    arrays = {k: p[k] for k in p.files}
+                k = sorted(arrays)
+                if keys is None:
+                    keys = k
+                if k != keys or len({v.shape[0] for v in arrays.values() if v.ndim >= 1 and v.shape[0] > 1}) > 1:
+                    raise ValueError(f"keys {k} / inconsistent cohort counts")
+            except Exception as e:
+                bad += 1
+                print(f"BAD {f}: {e}", flush=True)
+        print(f"shard {a.shard}: verified {len(files) - bad} ok, {bad} bad")
+        raise SystemExit(1 if bad else 0)
     done = skipped = 0
     for f in files:
         dst = os.path.join(a.out, os.path.basename(f)) if a.out else f
