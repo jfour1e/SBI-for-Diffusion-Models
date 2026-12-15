@@ -544,6 +544,8 @@ def main():
                        hier_stage=(args.hier_stage or args.stage
                                    if args.hier_contrasts else None),
                        fdr_applied=bool(args.fdr),
+                       restrict_subjects=(os.path.abspath(args.restrict_subjects)
+                                          if args.restrict_subjects else None),
                        n_subjects=int(len(df))), f, indent=2)
 
     om = tests[tests.role == "omnibus"]

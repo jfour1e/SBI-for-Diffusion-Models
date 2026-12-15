@@ -292,7 +292,7 @@ def caption(df: pd.DataFrame, t: pd.DataFrame) -> str:
         "",
         "human_vabs_heatmap_by_group: the same matrix split TD / ASD / PMS. This is a SECONDARY "
         "view. A Vineland standard score is continuous and the pooled panel is the primary "
-        "analysis; splitting it costs power and PMS has only eight subjects, so a single "
+        f"analysis; splitting it costs power and PMS has only {int((df.group == 'PMS').sum())} subjects, so a single "
         "influential subject can move a cell from null to |rho| > 0.8. Read panel C as "
         "descriptive and do not quote a PMS cell on its own. The four scales correlate 0.82-0.95 "
         "with each other, so the four columns are not four independent tests.",

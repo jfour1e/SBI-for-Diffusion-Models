@@ -76,7 +76,7 @@ SPECIES_GROUPS = {
 }
 # expected per-group n, asserted in main()
 EXPECT_N = {
-    "marmoset": {"WT": 32, "Shank3": 15},
+    "marmoset": {"WT": 32, "Shank3": 14},
     "mouse": {"WT": 29, "SHANK3-HET": 14, "SHANK3-HOM": 19},
     "human": {"TD": 51, "ASD": 107, "PMS": 9},
 }
@@ -154,10 +154,11 @@ def _finish(df: pd.DataFrame, species: str, notes: dict) -> pd.DataFrame:
 
 
 def load_marmoset(csv: str, notes: dict) -> pd.DataFrame:
-    """randomProb trials of every marmoset that ran the condition."""
+    """randomProb trials of every QC-passing marmoset that ran the condition."""
     parts = []
     for c in pd.read_csv(csv, dtype=STR_COLS, chunksize=2_000_000, low_memory=False):
-        parts.append(c[(c["specie"] == "Marmoset") & (c["stage"] == "randomProb")])
+        parts.append(c[(c["specie"] == "Marmoset") & (c["stage"] == "randomProb")
+                       & c["passes_our_acc_trial_QC"].astype(bool)])
     df = pd.concat(parts, ignore_index=True)
     df = df.rename(columns={"name": "subject"})
     df["session"] = df.subject.astype(str) + "|" + df.session_datetime.astype(str)
@@ -720,8 +721,9 @@ SPECIES_NOTE = {
               "levels all three groups share (70/30 and 60/40) leaves the TD-PMS "
               "gap essentially intact (Hedges' g 1.76 -> 1.60, Welch "
               "p = 2.7e-9)."),
-    "marmoset": ("Cohort note. n = 47, not the 49 marmosets in the full data "
-                 "set: Mara and River never ran the randomProb condition."),
+    "marmoset": ("Cohort note. n = 46, not the 49 marmosets in the full data "
+                 "set: Mara and River never ran the randomProb condition, and "
+                 "Nathanial fails `passes_our_acc_trial_QC`."),
     "mouse": ("Cohort note. The 62 mice are the QC-filtered cohort "
               "(`passes_our_acc_trial_QC`, which is all-or-nothing per mouse "
               "and excludes 8 animals). 80-20 is a single fixed difficulty, so "
