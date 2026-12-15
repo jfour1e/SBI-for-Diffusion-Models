@@ -6,7 +6,8 @@ For unit parameter d with v2 prior N(loc_d, scale_d) in unconstrained space:
   z[i, d]   ~ N(mu[group(i), d], sigma_d)
 phi = [m (G*D, group-major), s (D)].
 `overrides` replaces, per unit parameter, the m prior N(0, MU_SD) with N(mu_loc, mu_sd) and the
-s prior with N(sigma_log_loc, sigma_log_sd).
+s prior with N(sigma_log_loc, sigma_log_sd); a 7-tuple also replaces the s_session prior with
+N(session_log_loc, session_log_sd).
 
 With `session_level`, units are sessions nested in animals:
   z_animal[a, d]  ~ N(mu[group(a), d], sigma_d)
@@ -28,10 +29,24 @@ MU_SD = 0.6
 SIGMA_MEDIAN_FRAC = 0.5
 SIGMA_LOG_SD = 0.5
 
-# name -> ((param, mu_loc, mu_sd, sigma_log_loc, sigma_log_sd), ...)
-HYPERPRIOR_PRESETS: dict[str, tuple[tuple[str, float, float, float, float], ...]] = {
+# name -> ((param, mu_loc, mu_sd, sigma_log_loc, sigma_log_sd[, session_log_loc, session_log_sd]), ...)
+HYPERPRIOR_PRESETS: dict[str, tuple[tuple, ...]] = {
     "default": (),
     "plapse_wide": (("p_lapse", -2.0, 1.2, 0.3, 0.6),),
+    "mouse_wide": (
+        ("a0", 0.0, 0.6, -0.4, 0.7, -0.69, 0.6),
+        ("v", -0.8, 1.0, -0.5, 0.6, -0.9, 0.6),
+        ("B", -0.8, 0.8, -0.69, 0.5, -0.9, 0.6),
+        ("tau", 0.8, 0.8, -0.69, 0.5, -1.2, 0.6),
+        ("p_lapse", -2.0, 1.2, 0.3, 0.6, -0.69, 0.5),
+        ("w_corr", 0.2, 0.8, -0.69, 0.5, -1.0, 0.6),
+        ("w_err", 0.0, 0.6, -1.0, 0.7, -1.1, 0.6),
+    ),
+    "marmoset_wide": (
+        ("v", -0.7, 0.9, -0.2, 0.6, -0.3, 0.6),
+        ("tau", 0.3, 0.6, 0.0, 0.7, 0.0, 0.7),
+        ("p_lapse", -2.0, 1.2, 0.3, 0.6, 0.0, 0.6),
+    ),
 }
 
 
@@ -43,7 +58,7 @@ class CohortHyperprior:
     mu_sd: float = MU_SD
     sigma_median_frac: float = SIGMA_MEDIAN_FRAC
     sigma_log_sd: float = SIGMA_LOG_SD
-    overrides: tuple[tuple[str, float, float, float, float], ...] = ()
+    overrides: tuple[tuple, ...] = ()
     session_level: bool = False
     session_df: float | None = 4.0
 
@@ -61,7 +76,7 @@ class CohortHyperprior:
         mu_loc, mu_sd = np.zeros(D), np.full(D, self.mu_sd)
         s_loc, s_sd = np.full(D, math.log(self.sigma_median_frac)), np.full(D, self.sigma_log_sd)
         names = list(self.unit_prior.param_names)
-        for name, ml, ms, sl, ss in self.overrides:
+        for name, ml, ms, sl, ss, *_ in self.overrides:
             d = names.index(name)
             mu_loc[d], mu_sd[d], s_loc[d], s_sd[d] = ml, ms, sl, ss
         return mu_loc, mu_sd, s_loc, s_sd
@@ -83,7 +98,13 @@ class CohortHyperprior:
 
     def _session_prior(self) -> tuple[np.ndarray, np.ndarray]:
         D = self.d_unit
-        return np.full(D, math.log(self.sigma_median_frac)), np.full(D, self.sigma_log_sd)
+        loc, sd = np.full(D, math.log(self.sigma_median_frac)), np.full(D, self.sigma_log_sd)
+        names = list(self.unit_prior.param_names)
+        for o in self.overrides:
+            if len(o) == 7:
+                d = names.index(o[0])
+                loc[d], sd[d] = o[5], o[6]
+        return loc, sd
 
     def phi_loc(self) -> np.ndarray:
         mu_loc, _, s_loc, _ = self._per_param()

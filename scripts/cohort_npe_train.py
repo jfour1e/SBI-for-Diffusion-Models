@@ -1,7 +1,8 @@
 #!/usr/bin/env python
 """Train the single-network hierarchical NPE on simulated cohorts.
 
-Training chunks are streamed from disk, BUFFER_CHUNKS at a time; validation is held in memory.
+Training chunks are streamed from disk, BUFFER_CHUNKS at a time, the next buffer loading in a
+background thread; validation is held in memory.
 Chunks may hold cohorts of different sizes (DESIGN=random corpora); they are padded to a common
 unit count and the padding is masked inside the network.
 
@@ -20,6 +21,9 @@ Env vars:
   PATIENCE       epochs without val improvement before stopping (default 20)
   SEED           default 0
   RESUME         1 = continue from OUT_DIR/last.pt if present (default 0)
+  INIT_FROM      best.pt to warm-start the weights from (fresh optimizer and schedule)
+  REPLAY_DIR     second random-design corpus whose train chunks are mixed in
+  REPLAY_CHUNKS  how many REPLAY_DIR train chunks to mix in, a fixed seeded subset (default all)
 """
 from __future__ import annotations
 
@@ -27,6 +31,7 @@ import glob
 import json
 import os
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import torch
@@ -34,7 +39,7 @@ import torch
 from sbi_for_diffusion_models.data_simulator import trial_feature_dim
 from sbi_for_diffusion_models.models.rt_choice_model import max_num_pulses
 from sbi_for_diffusion_models.cohort_npe import (
-    AnimalCohortDesign, AnimalCohortEmbedding, AnimalCohortNPE, CohortDesign, CohortEmbedding,
+    AnimalCohortDesign, AnimalCohortEmbedding, AnimalDesignSet, AnimalCohortNPE, CohortDesign, CohortEmbedding,
     CohortHyperprior, CohortNPE, DesignSampler, stack_animal_designs, stack_designs, unpack_x_torch,
 )
 
@@ -48,7 +53,9 @@ def read_meta(corpus_dir: str) -> dict:
         return json.load(f)
 
 
-def layout_from_meta(meta: dict) -> CohortDesign | DesignSampler | AnimalCohortDesign:
+def layout_from_meta(meta: dict) -> CohortDesign | DesignSampler | AnimalCohortDesign | AnimalDesignSet:
+    if "design_set" in meta:
+        return AnimalDesignSet.from_dict(meta["design_set"])
     if "design" in meta:
         if "animals" in meta["design"]:
             return AnimalCohortDesign.from_dict(meta["design"])
@@ -57,7 +64,7 @@ def layout_from_meta(meta: dict) -> CohortDesign | DesignSampler | AnimalCohortD
 
 
 def is_animal(layout) -> bool:
-    return isinstance(layout, AnimalCohortDesign)
+    return isinstance(layout, (AnimalCohortDesign, AnimalDesignSet))
 
 
 def split_files(corpus_dir: str, kind: str) -> list[str]:
@@ -84,6 +91,8 @@ def _one_file(p, meta: dict) -> dict[str, np.ndarray]:
     else:
         out.update({k: p[k] for k in PACKED})
         out["n_pulses"] = int(p["n_pulses"])
+    if "condition" in p:
+        out["condition"] = p["condition"]
     if "session_animal_idx" in p:
         out.update({k: p[k] for k in ANIMAL_KEYS})
         sai, agi = out["session_animal_idx"].astype(np.int64), out["animal_group_idx"].astype(np.int64)
@@ -133,7 +142,7 @@ def batch_design(d: dict, idx, dev) -> tuple[torch.Tensor, ...]:
 
 
 def build(meta: dict, device, unit_head: bool = False):
-    """-> (net, layout, hp); layout is a CohortDesign, DesignSampler or AnimalCohortDesign."""
+    """-> (net, layout, hp); layout is a CohortDesign, DesignSampler, AnimalCohortDesign or AnimalDesignSet."""
     layout = layout_from_meta(meta)
     if "n_pulses" in meta and int(meta["n_pulses"]) != max_num_pulses():
         raise SystemExit(f"corpus has P={meta['n_pulses']} but SPECIES gives P={max_num_pulses()}")
@@ -141,9 +150,12 @@ def build(meta: dict, device, unit_head: bool = False):
     trial_dim = trial_feature_dim(max_num_pulses(), ar=True)
     head = dict(unit_head=unit_head, z_loc=hp.unit_prior.loc_arr, z_scale=hp.unit_prior.scale_arr)
     if is_animal(layout):
+        if isinstance(layout, AnimalDesignSet):
+            s_ref, a_ref = layout.s_ref, layout.a_ref
+        else:
+            s_ref, a_ref = int(np.median(layout.sessions_per_animal())), layout.n_animals
         emb = AnimalCohortEmbedding(trial_dim=trial_dim, n_groups=layout.n_groups, d_unit=hp.d_unit,
-                                    t_ref=layout.t_sim, s_ref=int(np.median(layout.sessions_per_animal())),
-                                    a_ref=layout.n_animals)
+                                    t_ref=layout.t_sim, s_ref=s_ref, a_ref=a_ref)
         net = AnimalCohortNPE(emb, d_phi=hp.d_phi, phi_loc=hp.phi_loc(), phi_scale=hp.phi_scale(), **head)
     else:
         n_ref = layout.n_units if isinstance(layout, CohortDesign) else layout.n_ref
@@ -178,8 +190,21 @@ def main() -> None:
           f"unit_head={unit_head}", flush=True)
 
     tr_files = split_files(corpus_dir, "train")
+    replay_dir = os.environ.get("REPLAY_DIR")
+    if replay_dir:
+        if "design_sampler" not in meta or "design_sampler" not in read_meta(replay_dir):
+            raise SystemExit("REPLAY_DIR needs random-design corpora on both sides")
+        rp = split_files(replay_dir, "train")
+        n_rp = int(os.environ.get("REPLAY_CHUNKS", len(rp)))
+        rp = [rp[i] for i in sorted(np.random.default_rng(seed).choice(len(rp), n_rp, replace=False))]
+        print(f"replay: {len(rp)} chunks from {replay_dir}", flush=True)
+        tr_files = tr_files + rp
     va = load_split(corpus_dir, "val")
     print(f"train: {len(tr_files)} chunks (streamed, buffer {buffer_chunks})", flush=True)
+    init_from = os.environ.get("INIT_FROM")
+    if init_from:
+        net.load_state_dict(torch.load(init_from, map_location=dev, weights_only=False)["state_dict"])
+        print(f"initialised from {init_from}", flush=True)
 
     def run(d, idx):
         """-> (flow, aux, unit[, animal]) mean NLLs for cohorts `idx`."""
@@ -210,25 +235,35 @@ def main() -> None:
         if sched is not None:
             sched.load_state_dict(st["sched"])
         rng.bit_generator.state = st["rng"]
-        torch.set_rng_state(st["torch_rng"])
+        torch.set_rng_state(st["torch_rng"].cpu())
         best, bad, hist, start = st["best"], st["bad"], st["hist"], st["epoch"] + 1
         print(f"resumed from epoch {st['epoch']}; best val_flow {best:.4f}", flush=True)
     n_va = va["phi"].shape[0]
+    loader = ThreadPoolExecutor(max_workers=1)
     for epoch in range(start, max_epochs):
         t0 = time.time()
         net.train()
         tr = None
-        n_steps = 0
+        n_steps = n_skip = 0
         order = rng.permutation(len(tr_files))
-        for c in range(0, len(order), buffer_chunks):
-            buf = load_files([tr_files[i] for i in order[c:c + buffer_chunks]], meta)
+        groups = [[tr_files[i] for i in order[c:c + buffer_chunks]] for c in range(0, len(order), buffer_chunks)]
+        nxt = loader.submit(load_files, groups[0], meta)
+        for g in range(len(groups)):
+            buf = nxt.result()
+            if g + 1 < len(groups):
+                nxt = loader.submit(load_files, groups[g + 1], meta)
             perm = rng.permutation(buf["phi"].shape[0])
             for i in range(0, len(perm) - batch + 1, batch):
                 parts = run(buf, np.sort(perm[i:i + batch]))
                 loss = parts[0] + aux_w * parts[1] + unit_w * sum(parts[2:])
+                if not torch.isfinite(loss):
+                    n_skip += 1
+                    continue
                 opt.zero_grad()
                 loss.backward()
-                torch.nn.utils.clip_grad_norm_(net.parameters(), 5.0)
+                if not torch.isfinite(torch.nn.utils.clip_grad_norm_(net.parameters(), 5.0)):
+                    n_skip += 1
+                    continue
                 opt.step()
                 vals = np.array([t.item() for t in parts])
                 tr = vals if tr is None else tr + vals
@@ -251,7 +286,7 @@ def main() -> None:
         row = {"epoch": epoch}
         row.update({f"train_{n}": float(tr[j]) for j, n in enumerate(names)})
         row.update({f"val_{n}": float(vl[j]) for j, n in enumerate(names)})
-        row.update({"lr": lr_epoch, "sec": time.time() - t0})
+        row.update({"lr": lr_epoch, "skipped": n_skip, "sec": time.time() - t0})
         hist.append(row)
         print(json.dumps({k: round(v, 4) for k, v in row.items()}), flush=True)
         with open(os.path.join(out_dir, "history.json"), "w") as f:
@@ -262,7 +297,8 @@ def main() -> None:
                         "val_flow": va_f, "aux_weight": aux_w, "weight_decay": wd,
                         "unit_head": unit_head, "unit_weight": unit_w,
                         "lr": lr, "lr_schedule": lr_schedule, "max_epochs": max_epochs, "seed": seed,
-                        "n_train_chunks": len(tr_files)}, os.path.join(out_dir, "best.pt"))
+                        "n_train_chunks": len(tr_files), "init_from": init_from,
+                        "replay_dir": replay_dir}, os.path.join(out_dir, "best.pt"))
         else:
             bad += 1
         torch.save({"state_dict": net.state_dict(), "opt": opt.state_dict(),

@@ -100,6 +100,8 @@ def load_marmoset_session_units(
     require_groups: bool = True,
     min_trials: int = 0,
     drop_params: tuple[str, ...] = (),
+    exclude_animals: tuple[str, ...] = (),
+    stages: tuple[str, ...] = (),
 ) -> list[UnitStats]:
     """Read `<outdir>/<sessions_csv>` and
     `<outdir>/animals/<animal>/<stage>/<session_dirname>/posterior.npy` into one UnitStats
@@ -136,6 +138,16 @@ def load_marmoset_session_units(
         df = df[df["n_trials"].astype(int) >= int(min_trials)].copy()
         if df.empty:
             raise ValueError(f"no session in {csv_path} has >= {min_trials} trials")
+    if exclude_animals:
+        absent = set(exclude_animals) - set(df["animal"].astype(str))
+        if absent:
+            raise ValueError(f"exclude_animals not in {csv_path}: {sorted(absent)}")
+        df = df[~df["animal"].astype(str).isin(exclude_animals)].copy()
+    if stages:
+        absent = set(stages) - set(df["stage"].astype(str))
+        if absent:
+            raise ValueError(f"stages not in {csv_path}: {sorted(absent)}")
+        df = df[df["stage"].astype(str).isin(stages)].copy()
 
     units, missing = [], []
     for r in df.itertuples():

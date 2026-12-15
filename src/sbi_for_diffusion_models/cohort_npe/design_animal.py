@@ -100,17 +100,20 @@ def stack_animal_designs(
     return out
 
 
-def _session_trial_counts(csv_path: str, animals: Sequence[str], stage: str, min_trials: int) -> pd.Series:
-    """Trials per (name, session_datetime), filtered exactly as `load_mouse.load_mouse_sessions`."""
+def _session_trial_counts(
+    csv_path: str, animals: Sequence[str], stage: str, min_trials: int, *,
+    specie: str = "Mouse", stage_col: str = "stage_cat",
+) -> pd.Series:
+    """Trials per (name, session_datetime), filtered as `load_mouse_sessions` / `load_marmoset_sessions`."""
     df = pd.read_csv(
         csv_path,
         compression="infer",
         dtype={"flashes_left": str, "flashes_right": str},
         low_memory=False,
     )
-    df = df[(df["specie"] == "Mouse")
+    df = df[(df["specie"] == specie)
             & (df["name"].isin(list(animals)))
-            & (df["stage_cat"] == stage)]
+            & (df[stage_col] == stage)]
     df = df.dropna(subset=["rt", "choice", "correct_side", "flashes_left", "flashes_right"])
     counts = df.groupby(["name", "session_datetime"]).size()
     return counts[counts >= int(min_trials)]
@@ -124,17 +127,25 @@ def animal_design_from_data(
     groups: tuple[str, ...] = ("WT", "SHANK3-HET", "SHANK3-HOM"),
     t_sim: int = 384,
     min_trials: int = 64,
+    specie: str = "Mouse",
+    stage_col: str = "stage_cat",
+    exclude: Sequence[str] = (),
 ) -> AnimalCohortDesign:
-    """Build the design from the trial file (`name`, `group`, `stage_cat`, `session_datetime`, ...)
-    and a cohort roster (`name`, `group`); animals without a surviving session are dropped."""
-    roster = pd.read_csv(cohort_csv, usecols=["name", "group"], low_memory=False).drop_duplicates()
+    """Build the design from the trial file (`name`, `specie`, `group`, `stage_col`, `session_datetime`, ...)
+    and a cohort roster (`name`, `group`[, `specie`]); animals in `exclude` or without a surviving
+    session are dropped."""
+    roster = pd.read_csv(cohort_csv, usecols=lambda c: c in ("name", "group", "specie"), low_memory=False)
+    if "specie" in roster:
+        roster = roster[roster["specie"] == specie].drop(columns="specie")
+    roster = roster.drop_duplicates()
+    roster = roster[~roster["name"].isin(list(exclude))]
     if roster["name"].duplicated().any():
         raise ValueError("cohort roster assigns an animal to more than one group")
     roster = roster[roster["group"].isin(groups)]
     gi = {g: i for i, g in enumerate(groups)}
     roster = roster.assign(gidx=roster["group"].map(gi)).sort_values(["gidx", "name"])
 
-    counts = _session_trial_counts(csv_path, roster["name"], stage, min_trials)
+    counts = _session_trial_counts(csv_path, roster["name"], stage, min_trials, specie=specie, stage_col=stage_col)
     with_sessions = set(counts.index.get_level_values("name"))
     roster = roster[roster["name"].isin(with_sessions)].reset_index(drop=True)
     animals = tuple(roster["name"])
@@ -152,3 +163,44 @@ def animal_design_from_data(
         n_trials=np.minimum(counts["n"].to_numpy(np.int64), int(t_sim)),
         t_sim=int(t_sim),
     )
+
+
+@dataclass(frozen=True)
+class AnimalDesignSet:
+    """One AnimalCohortDesign per task condition; s_ref / a_ref are fixed embedding reference counts."""
+    conditions: tuple[str, ...]
+    designs: tuple[AnimalCohortDesign, ...]
+    s_ref: int
+    a_ref: int
+
+    @classmethod
+    def build(cls, designs: dict[str, AnimalCohortDesign]) -> "AnimalDesignSet":
+        ds = tuple(designs.values())
+        if len({d.groups for d in ds}) != 1 or len({d.t_sim for d in ds}) != 1:
+            raise ValueError("condition designs must share groups and t_sim")
+        spa = np.concatenate([d.sessions_per_animal() for d in ds])
+        return cls(tuple(designs), ds, int(np.median(spa)), int(max(d.n_animals for d in ds)))
+
+    def __getitem__(self, condition: str) -> AnimalCohortDesign:
+        return self.designs[self.conditions.index(condition)]
+
+    @property
+    def groups(self) -> tuple[str, ...]:
+        return self.designs[0].groups
+
+    @property
+    def n_groups(self) -> int:
+        return len(self.groups)
+
+    @property
+    def t_sim(self) -> int:
+        return self.designs[0].t_sim
+
+    def to_dict(self) -> dict:
+        return {"conditions": list(self.conditions), "designs": [d.to_dict() for d in self.designs],
+                "s_ref": self.s_ref, "a_ref": self.a_ref}
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "AnimalDesignSet":
+        return cls(tuple(d["conditions"]), tuple(AnimalCohortDesign.from_dict(x) for x in d["designs"]),
+                   int(d["s_ref"]), int(d["a_ref"]))

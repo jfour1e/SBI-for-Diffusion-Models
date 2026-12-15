@@ -115,7 +115,7 @@ class CohortNPE(nn.Module):
         ctx, aux_mean, aux_log_sd, unit_mask, u = self.embedding(x, n_trials, group_idx)
         phi_std = (phi - self.phi_loc) / self.phi_scale
         flow_nll = -self.flow(ctx).log_prob(phi_std)
-        nll = (0.5 * ((z_std - aux_mean) / aux_log_sd.exp()) ** 2 + aux_log_sd).sum(-1)
+        nll = _aux_nll(z_std, aux_mean, aux_log_sd)
         m = unit_mask.to(nll.dtype)
         aux_nll = (nll * m).sum(-1) / m.sum(-1)
         if not self.unit_head:
@@ -141,6 +141,15 @@ class CohortNPE(nn.Module):
         ctx, _, _, unit_mask, u = self.embedding(x, n_trials, group_idx)
         s = self.unit_flow(self._unit_context(ctx, u)).sample((n_samples,))
         return s * self.z_scale + self.z_loc, unit_mask
+
+
+AUX_LOG_SD_MIN = -6.0
+
+
+def _aux_nll(z_std, mean, log_sd):
+    """Gaussian NLL summed over parameters; log_sd floored in the forward pass, gradient passed through."""
+    log_sd = log_sd + (log_sd.clamp(min=AUX_LOG_SD_MIN) - log_sd).detach()
+    return (0.5 * ((z_std - mean) / log_sd.exp()) ** 2 + log_sd).sum(-1)
 
 
 def _pool_by_index(u, idx, n_slots: int, pad: int):
@@ -276,7 +285,7 @@ class AnimalCohortNPE(CohortNPE):
         ctx, aux_mean, aux_log_sd, smask, u, v, amask = self.embedding(x, n_trials, session_animal_idx, animal_group_idx)
         phi_std = (phi - self.phi_loc) / self.phi_scale
         flow_nll = -self.flow(ctx).log_prob(phi_std)
-        nll = (0.5 * ((z_std - aux_mean) / aux_log_sd.exp()) ** 2 + aux_log_sd).sum(-1)
+        nll = _aux_nll(z_std, aux_mean, aux_log_sd)
         aux_nll = self._masked_mean(nll, smask)
         zero = torch.zeros_like(flow_nll)
         if not self.unit_head:

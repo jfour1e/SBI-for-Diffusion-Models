@@ -4,7 +4,7 @@
     three-level:  m_tilde_i ~ MVN( eta_i           , S_tilde_i + u_i * Sigma_within[g(i)]  )
 
 with `eta_i = mu_animal[a(i)] + beta_stage[s(i)] + beta_gxs[g(i),s(i)] + beta_cov . x_i`
-and `u` an optional scalar Student-t mixing weight. Hyperprior scales are relative to the
+(+ `delta[a(i),s(i)]` with `animal_stage=True`) and `u` an optional scalar Student-t mixing weight. Hyperprior scales are relative to the
 NPE prior scale `sigma0`.
 """
 from __future__ import annotations
@@ -40,8 +40,10 @@ NU_PRIOR_RATE = 0.1
 @lru_cache(maxsize=16)
 def sum_to_zero_basis(n: int) -> np.ndarray:
     """(n, n-1) matrix with orthonormal columns spanning {x : sum(x) = 0}."""
-    if n < 2:
-        raise ValueError(f"sum-to-zero basis needs n >= 2, got {n}")
+    if n < 1:
+        raise ValueError(f"sum-to-zero basis needs n >= 1, got {n}")
+    if n == 1:
+        return np.zeros((1, 0))
     C = np.eye(n) - np.ones((n, n)) / n
     U, s, _Vt = np.linalg.svd(C)
     B = U[:, : n - 1]
@@ -180,6 +182,7 @@ def three_level_model(
     lkj_concentration: float = LKJ_CONCENTRATION,
     pop_dist: str = "student_t",
     animal_dist: str = "normal",
+    animal_stage: bool = False,
 ):
     """Session -> animal -> group model with stage as a fixed effect (marmosets, mice).
 
@@ -203,12 +206,15 @@ def three_level_model(
         covariates: (N, K) session covariates or None; `beta_cov` is (K, D).
         reference_group: group whose interaction terms are zero.
         animal_dist: "normal" or "student_t" for animals around the group mean.
+        animal_stage: add an animal x stage random effect
+            `delta[a,s] ~ N(0, diag(sigma_animal_stage[g(a)])^2)`.
 
     Sampled sites: mu_group, log_sigma_between, log_sigma_within, L_corr_between,
         L_corr_within, eta_animal, beta_stage_raw, beta_gxs_raw, beta_cov_raw, nu, u
-        (+ nu_animal, u_animal when animal_dist="student_t").
+        (+ nu_animal, u_animal when animal_dist="student_t"; log_sigma_animal_stage,
+        eta_animal_stage when animal_stage).
     Deterministic sites: sigma_between, sigma_within, sigma_within_sd, mu_animal,
-        beta_stage, beta_gxs, beta_cov.
+        beta_stage, beta_gxs, beta_cov (+ sigma_animal_stage).
     """
     if corr not in CORR_STRUCTURES:
         raise ValueError(f"corr must be one of {CORR_STRUCTURES}, got {corr!r}")
@@ -325,6 +331,21 @@ def three_level_model(
         mu_animal[animal_idx] + beta_stage[stage_idx]
         + beta_gxs[session_group_idx, stage_idx] + cov_term
     )
+    if animal_stage:
+        log_sigma_as = numpyro.sample(
+            "log_sigma_animal_stage",
+            dist.Normal(
+                jnp.broadcast_to(jnp.log(sigma_median_frac * prior_scale), (n_groups, D)),
+                sigma_log_sd,
+            ).to_event(2),
+        )
+        sigma_as = numpyro.deterministic("sigma_animal_stage", jnp.exp(log_sigma_as))
+        eta_as = numpyro.sample(
+            "eta_animal_stage",
+            dist.Normal(jnp.zeros((n_animals * n_stages, D)), 1.0).to_event(2),
+        )
+        cell = animal_idx * n_stages + stage_idx
+        eta_session = eta_session + sigma_as[session_group_idx] * eta_as[cell]
 
     Sigma_within = _scaled_cov(sigma_within, L_w)             # (n_groups, D, D)
     if pop_dist == "student_t":
@@ -351,6 +372,7 @@ def model_hyperparams(
     pop_dist: str = "normal",
     animal_dist: str | None = None,
     beta_scale_frac: float | None = None,
+    animal_stage: bool = False,
 ) -> dict:
     """The hyperparameter block, for the manifest and for prior-sensitivity sweeps."""
     out = dict(
@@ -367,4 +389,6 @@ def model_hyperparams(
         out["animal_dist"] = animal_dist
     if beta_scale_frac is not None:
         out["beta_scale_frac"] = beta_scale_frac
+    if animal_stage:
+        out["animal_stage"] = True
     return out

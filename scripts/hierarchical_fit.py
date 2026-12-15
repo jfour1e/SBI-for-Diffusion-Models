@@ -29,10 +29,13 @@ ROBUST = os.environ.get("ROBUST", "1") not in ("0", "false", "False")
 CORR = os.environ.get("CORR", "lkj")
 POP_DIST = os.environ.get("POP_DIST", "student_t")
 ANIMAL_DIST = os.environ.get("ANIMAL_DIST", "normal")
+ANIMAL_STAGE = os.environ.get("ANIMAL_STAGE", "0") in ("1", "true", "True")
 EPS_FRAC_ENV = os.environ.get("EPS_FRAC")
 MIN_TRIALS = int(os.environ.get("MIN_TRIALS", "0"))
 # parameters to drop before the prior division
 DROP_PARAMS = tuple(p for p in os.environ.get("DROP_PARAMS", "").split(",") if p)
+EXCLUDE_ANIMALS = tuple(a for a in os.environ.get("EXCLUDE_ANIMALS", "").split(",") if a)
+ONLY_STAGES = tuple(s for s in os.environ.get("ONLY_STAGES", "").split(",") if s)
 NUM_WARMUP = int(os.environ.get("NUM_WARMUP", "1000"))
 NUM_SAMPLES = int(os.environ.get("NUM_SAMPLES", "1000"))
 NUM_CHAINS = int(os.environ.get("NUM_CHAINS", "4"))
@@ -228,7 +231,7 @@ def fit_three_level(spec, prior, H, jax, MCMC, NUTS, az):
     t0 = time.time()
     units = H.load_marmoset_session_units(
         SOURCE_DIR, spec, mode=DIVIDE_MODE, robust=ROBUST, min_trials=MIN_TRIALS,
-        drop_params=DROP_PARAMS, **eps_kw)
+        drop_params=DROP_PARAMS, exclude_animals=EXCLUDE_ANIMALS, stages=ONLY_STAGES, **eps_kw)
     counts = H.group_counts(units)
     div = H.divide_summary(units)
     print(f"  loaded {len(units)} sessions in {time.time() - t0:.1f}s  "
@@ -258,12 +261,13 @@ def fit_three_level(spec, prior, H, jax, MCMC, NUTS, az):
 
     hyper = H.model_hyperparams(kappa=KAPPA, sigma_log_sd=SIGMA_LOG_SD, corr=CORR,
                                 pop_dist=POP_DIST, animal_dist=ANIMAL_DIST,
-                                beta_scale_frac=0.5)
+                                beta_scale_frac=0.5, animal_stage=ANIMAL_STAGE)
     model_args = (design.m_obs, design.S_obs, design.animal_idx, design.animal_group_idx,
                   design.stage_idx, design.X, design.n_groups, design.n_animals,
                   design.n_stages, prior.loc_arr, prior.scale_arr)
     model_kwargs = dict(reference_group=ref_i, kappa=KAPPA, sigma_log_sd=SIGMA_LOG_SD,
-                        corr=CORR, pop_dist=POP_DIST, animal_dist=ANIMAL_DIST)
+                        corr=CORR, pop_dist=POP_DIST, animal_dist=ANIMAL_DIST,
+                        animal_stage=ANIMAL_STAGE)
 
     print(f"  NUTS: {NUM_CHAINS} chains x ({NUM_WARMUP} warmup + {NUM_SAMPLES} samples), "
           f"target_accept={TARGET_ACCEPT}")
@@ -286,6 +290,8 @@ def fit_three_level(spec, prior, H, jax, MCMC, NUTS, az):
         var_names.append("beta_gxs_raw")
     if POP_DIST == "student_t":
         var_names.append("nu")
+    if ANIMAL_STAGE:
+        var_names.append("log_sigma_animal_stage")
     diag, ok = _diagnostics(idata, var_names, OUTDIR)
 
     post = mcmc.get_samples()
@@ -322,7 +328,11 @@ def fit_three_level(spec, prior, H, jax, MCMC, NUTS, az):
 
     vc_b = H.variability_contrasts(sigma_between, labels, ref, prior, level="between")
     vc_w = H.variability_contrasts(sigma_within, labels, ref, prior, level="within")
-    vc = pd.concat([vc_b, vc_w], ignore_index=True)
+    vcs = [vc_b, vc_w]
+    if ANIMAL_STAGE:
+        vcs.append(H.variability_contrasts(np.asarray(post["sigma_animal_stage"]), labels, ref,
+                                           prior, level="animal_stage"))
+    vc = pd.concat(vcs, ignore_index=True)
     vc.to_csv(os.path.join(OUTDIR, "variability_contrasts.csv"), index=False)
 
     psc = H.per_stage_contrasts(mu_group, beta_gxs, labels, design.stage_labels, ref, prior)
@@ -401,7 +411,7 @@ def fit_three_level(spec, prior, H, jax, MCMC, NUTS, az):
         group_labels=labels, stage_labels=design.stage_labels,
         covariate_names=design.covariate_names,
         stage1_division=div, hyperparams=hyper, fit_seconds=round(fit_s, 1),
-        diagnostics=diag, identifiability=con, min_trials=MIN_TRIALS,
+        diagnostics=diag, identifiability=con, min_trials=MIN_TRIALS, exclude_animals=list(EXCLUDE_ANIMALS), only_stages=list(ONLY_STAGES),
         omitted_sessions_note=(
             "Stage 1 fitted 2123 of 2130 sessions; the 7 omissions all had <=12 trials and "
             "none were engaged (posterior leakage, Task 4 Finding 5). They lean Shank3 "

@@ -103,8 +103,8 @@ def test_prior_version_of_rejects_unknown_model():
 
 # ------------------------------------------------------------------ v2 shape
 
-def test_v2_spec_covers_both_species_and_all_params():
-    assert set(PRIOR_SPEC_V2) == {"human", "marmoset"}
+def test_v2_spec_covers_all_species_and_all_params():
+    assert set(PRIOR_SPEC_V2) == {"human", "marmoset", "mouse"}
     for species, spec in PRIOR_SPEC_V2.items():
         assert set(spec) == set(AR_PARAMS), species
         for name, (loc, scale) in spec.items():
@@ -157,7 +157,7 @@ def test_v2_human_models_keep_the_human_task_overrides():
 
 def test_build_prior_v2_rejects_bad_species_and_params():
     with pytest.raises(ValueError):
-        build_prior_v2("mouse", AR_PARAMS)
+        build_prior_v2("no_such_species", AR_PARAMS)
     with pytest.raises(ValueError):
         build_prior_v2("human", ("a0", "lam"))
 

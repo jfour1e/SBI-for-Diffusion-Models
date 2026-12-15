@@ -1,7 +1,7 @@
 """phi -> unit z -> sessions, for one CohortDesign per cohort (or one design shared by all)."""
 from __future__ import annotations
 
-from typing import Sequence
+from typing import Callable, Sequence
 
 import numpy as np
 import torch
@@ -54,13 +54,16 @@ def sample_population_animal(
 
 def _simulate_units(
     model_name: str, theta: np.ndarray, n_trials: np.ndarray, T: int, *, rng: np.random.Generator,
-    device: torch.device, t_bucket: int | None, p_success=None,
+    device: torch.device, t_bucket: int | None, p_success=None, p_success_per_trial_fn=None,
 ) -> tuple[np.ndarray, int]:
-    """theta (M, D) constrained, n_trials (M,) -> x (M, T, F) float16, zero past n_trials; returns (x, F)."""
+    """theta (M, D) constrained, n_trials (M,) -> x (M, T, F) float16, zero past n_trials; returns (x, F).
+    `p_success_per_trial_fn` defaults to the model's override."""
     sim_fn, _prior, _names, _tag, ar = select_model(model_name)
     if not ar:
         raise ValueError(f"{model_name} is not an AR model")
     ov = simulation_overrides_for(model_name)
+    if p_success_per_trial_fn is None:
+        p_success_per_trial_fn = ov.get("p_success_per_trial_fn")
     cfg = RUN_CONFIG_PARAMS
     P = max_num_pulses()
     F = trial_feature_dim(P, ar=True)
@@ -83,7 +86,7 @@ def _simulate_units(
             theta=torch.as_tensor(theta[sel], dtype=torch.float32),
             warn_on_timeouts=False,
             pulse_generator_fn=ov.get("pulse_generator_fn"),
-            p_success_per_trial_fn=ov.get("p_success_per_trial_fn"),
+            p_success_per_trial_fn=p_success_per_trial_fn,
         )
         x[sel, :t_b] = xb.reshape(len(sel), t_b, F).cpu().numpy()
     keep = np.arange(T)[None, :] < n_trials[:, None]
@@ -98,13 +101,14 @@ def simulate_animal_cohorts(
     n_cohorts: int,
     *,
     seed: int,
-    p_success: float,
+    p_success: float | None | Sequence[float | None],
+    p_success_per_trial_fn: Callable | None | Sequence[Callable | None] = None,
     device: torch.device = torch.device("cpu"),
     phi: np.ndarray | None = None,
     t_bucket: int | None = 64,
 ) -> dict[str, np.ndarray]:
     """Three-level cohorts: x is (K, S_max, t_sim, trial_dim) over sessions; `z` is per session,
-    `z_animal` per animal. All sessions share `p_success`."""
+    `z_animal` per animal. `p_success` / `p_success_per_trial_fn` are shared or per cohort."""
     K = int(n_cohorts)
     if isinstance(designs, AnimalCohortDesign):
         designs = [designs] * K
@@ -117,12 +121,22 @@ def simulate_animal_cohorts(
     rng = np.random.default_rng(seed)
     phi, z_animal, z = sample_population_animal(hp, layout["animal_group_idx"], layout["session_animal_idx"], rng, phi)
     valid = layout["session_animal_idx"] != PAD_ANIMAL                 # (K, S)
-    theta = to_constrained(z[valid], hp.unit_prior.kinds)
     n_trials = layout["n_trials"].astype(np.int64)
-    x_valid, F = _simulate_units(model_name, theta, n_trials[valid], T, rng=rng, device=device,
-                                 t_bucket=t_bucket, p_success=float(p_success))
-    x = np.zeros(valid.shape + (T, F), dtype=np.float16)
-    x[valid] = x_valid
+    ps = list(p_success) if isinstance(p_success, Sequence) else [p_success] * K
+    fns = list(p_success_per_trial_fn) if isinstance(p_success_per_trial_fn, Sequence) else [p_success_per_trial_fn] * K
+    if len(ps) != K or len(fns) != K:
+        raise ValueError(f"per-cohort tasks must have length {K}")
+    tasks = list(zip(ps, fns))
+    x = None
+    for task in dict.fromkeys(tasks):
+        sel = valid & np.array([t == task for t in tasks])[:, None]
+        p, fn = task
+        xs, F = _simulate_units(model_name, to_constrained(z[sel], hp.unit_prior.kinds),
+                                n_trials[sel], T, rng=rng, device=device, t_bucket=t_bucket,
+                                p_success=None if p is None else float(p), p_success_per_trial_fn=fn)
+        if x is None:
+            x = np.zeros(valid.shape + (T, F), dtype=np.float16)
+        x[sel] = xs
     return {"phi": phi.astype(np.float32), "z": z.astype(np.float32),
             "z_animal": z_animal.astype(np.float32), "x": x, **layout}
 

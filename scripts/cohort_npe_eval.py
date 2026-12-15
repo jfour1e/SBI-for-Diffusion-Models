@@ -5,13 +5,15 @@ Quantities: every phi dimension, plus group contrasts mu[g] - mu[ref] per unit p
 For random-design corpora the same metrics are also written per tercile of cohort size
 (total N and each group's N). With a unit head, per-unit posteriors p(z_i | cohort) are
 scored the same way, pooled over units and split by group; animal corpora also score the
-per-animal posteriors (metrics_animals.csv).
+per-animal posteriors (metrics_animals.csv). Corpora with a per-cohort `condition` get every
+metrics file split by condition (column `condition`, plus `all`).
 
 Env vars:
   RUN_DIR      default $OUT_DIR, then cohort_npe_runs/pilot (reads best.pt, writes eval/)
   RUN_DIRS     colon-separated member runs; the posterior is their equal-weight mixture
                (default RUN_DIR alone). RUN_DIR is then only the output location.
   SPLIT        corpus split to evaluate (default val); outputs go to eval/ or eval_<SPLIT>/
+  EVAL_NAME    output subdirectory of RUN_DIR, overriding the above
   CORPUS_DIR   default cohort_corpus/lapse_noleak_ar_human_v2 (reads <SPLIT>_*.npz)
   N_POST       posterior samples per cohort (default 1000)
   N_POST_UNIT  per-unit posterior samples (default 200)
@@ -205,7 +207,7 @@ def main() -> None:
     split = os.environ.get("SPLIT", "val")
     n_post = int(os.environ.get("N_POST", "1000"))
     n_post_unit = int(os.environ.get("N_POST_UNIT", "200"))
-    out_dir = os.path.join(run_dir, "eval" if split == "val" else f"eval_{split}")
+    out_dir = os.path.join(run_dir, os.environ.get("EVAL_NAME", "eval" if split == "val" else f"eval_{split}"))
     os.makedirs(out_dir, exist_ok=True)
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
@@ -244,12 +246,35 @@ def main() -> None:
     ranks = (q_post < q_true[None]).sum(0)  # (K, Q)
     pm, psd = q_post.mean(0), q_post.std(0)
 
-    df = metric_rows(q_true, q_post, prior_sd, names, ranks)
+    cond_masks = [(None, np.ones(K, dtype=bool))]
+    if "condition" in va:
+        cond_names = list(layout.conditions)
+        cond_masks = [("all", cond_masks[0][1])] + [(c, va["condition"] == i) for i, c in enumerate(cond_names)
+                                                    if (va["condition"] == i).any()]
+
+    def by_condition(fn) -> pd.DataFrame:
+        parts = []
+        for c, mask in cond_masks:
+            d = fn(mask)
+            if c is not None:
+                d.insert(0, "condition", c)
+            parts.append(d)
+        return pd.concat(parts, ignore_index=True)
+
+    df = by_condition(lambda m: metric_rows(q_true[m], q_post[:, m], prior_sd, names, ranks[m]))
     df.to_csv(os.path.join(out_dir, "metrics.csv"), index=False)
     np.savez(os.path.join(out_dir, f"posterior_{split}.npz"), post=post, phi=va["phi"],
-             group_counts=group_counts, groups=np.array(layout.groups))
-    with pd.option_context("display.width", 200, "display.max_rows", 200):
+             group_counts=group_counts, groups=np.array(layout.groups),
+             **({"condition": va["condition"]} if "condition" in va else {}))
+    with pd.option_context("display.width", 200, "display.max_rows", 400):
         print(df.round(3).to_string(index=False))
+    if "condition" in va:
+        summ = df[~df["quantity"].str.contains("p_lapse")].groupby("condition", sort=False).agg(
+            chi2_fail=("sbc_chi2", lambda c: int((c > CHI2_CRIT).sum())), n=("sbc_chi2", "size"),
+            cov90_min=("cov90", "min"), cov90_mean=("cov90", "mean"), zsd_min=("zscore_sd", "min"),
+            zsd_max=("zscore_sd", "max"), abs_mean_z_max=("mean_z", lambda c: float(np.abs(c).max())))
+        summ.insert(0, "K", [int(m.sum()) for _, m in cond_masks])
+        print(f"\nper condition, p_lapse excluded:\n{summ.round(3).to_string()}")
     sizes = pd.DataFrame(group_counts, columns=list(layout.groups)).describe().loc[["min", "50%", "max"]]
     print(f"\nK={K} {split} cohorts; SBC chi2 df={N_BINS - 1}, 95% crit {CHI2_CRIT}\ncohort sizes:\n{sizes.to_string()}")
 
@@ -290,7 +315,8 @@ def main() -> None:
     if animal:
         levels.append(("animals", animals, va["z_animal"], va["animal_group_idx"] != -1, va["animal_group_idx"]))
     for level, st, z_true, m_valid, gidx in levels:
-        du = st.rows(z_true, m_valid, gidx, layout.groups, pnames, unit_prior_sd(hp, level=level))
+        psd_u = unit_prior_sd(hp, level=level)
+        du = by_condition(lambda m: st.rows(z_true, m_valid & m[:, None], gidx, layout.groups, pnames, psd_u))
         du.to_csv(os.path.join(out_dir, f"metrics_{level}.csv"), index=False)
         st.save(os.path.join(out_dir, f"posterior_{level}_{split}.npz"), z_true, gidx,
                 **({"n_trials": va["n_trials"]} if level == "units" else {}))

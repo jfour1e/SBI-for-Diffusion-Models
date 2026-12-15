@@ -127,6 +127,20 @@ def generate_pulses_human_torch(
     return s
 
 
+def sample_p_correct_marmoset_cascade(
+    n_trials: int,
+    *,
+    device: torch.device,
+    dtype: torch.dtype = torch.float32,
+    generator: Optional[torch.Generator] = None,
+) -> Tensor:
+    """Per-trial p_correct for marmoset randomProb: 0.7 (3/4), 0.6 (3/16), Uniform(0, 1) (1/16)."""
+    u = torch.rand((n_trials,), device=device, generator=generator)
+    unif = torch.rand((n_trials,), device=device, generator=generator)
+    p = torch.where(u < 0.75, 0.7, torch.where(u < 0.9375, 0.6, unif))
+    return p.to(dtype)
+
+
 def sample_p_success_human_cascade(
     n_trials: int,
     *,

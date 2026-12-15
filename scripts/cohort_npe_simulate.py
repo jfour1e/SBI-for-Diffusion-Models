@@ -14,6 +14,12 @@ Env vars:
                 (roster, default DATA_PATH), STAGE (default 80-20; sets p_success), MAX_SESSIONS
                 per animal (default 8, 0 = all), DESIGN_SEED (session subset, default 0),
                 GROUPS default WT,SHANK3-HET,SHANK3-HOM, T_SIM default 384; requires SPECIES=mouse
+  animal, SPECIES=marmoset: one design per stage in STAGES (colon-separated, default
+                70-30:60-40:randomProb) from DATA_PATH (default ALLspecies_trials_FINAL.csv.gz);
+                chunk c uses stage (c-1) mod len(STAGES) for all its cohorts (KIND=local: STAGE),
+                stored per cohort as `condition`. MIN_TRIALS (default 1), EXCLUDE
+                (colon-separated, default Nathanial), MAX_SESSIONS default 0, GROUPS default WT,Shank3,
+                T_SIM default 512
   N_RANGES      random: one "lo-hi" per group in GROUPS order, e.g. "60-300,30-150,5-40"
   TRIALS        random: "pool" (resample DESIGN_CSV n_trials capped at T_SIM; default) or "lo-hi"
   T_BUCKET      units are simulated in buckets of their trial count rounded up to a multiple
@@ -44,11 +50,15 @@ import torch
 torch.distributions.Distribution.set_default_validate_args(False)
 
 from sbi_for_diffusion_models.cohort_npe import (
-    HYPERPRIOR_PRESETS, CohortHyperprior, DesignSampler, animal_design_from_data, design_from_fit_csv,
-    pack_x, simulate_animal_cohorts, simulate_cohorts, trials_pool_from_fit_csv,
+    HYPERPRIOR_PRESETS, AnimalDesignSet, CohortHyperprior, DesignSampler, animal_design_from_data,
+    design_from_fit_csv, pack_x, simulate_animal_cohorts, simulate_cohorts, trials_pool_from_fit_csv,
 )
 from sbi_for_diffusion_models.load_mouse import STAGE_CAT_P_SUCCESS
-from sbi_for_diffusion_models.models.rt_choice_model import max_num_pulses
+from sbi_for_diffusion_models.models.rt_choice_model import max_num_pulses, sample_p_correct_marmoset_cascade
+from sbi_for_diffusion_models.run_config import SPECIES
+
+MARMOSET_STAGE_TASK = {"70-30": (0.7, None), "60-40": (0.6, None),
+                       "randomProb": (None, sample_p_correct_marmoset_cascade)}
 
 
 def _range(s: str) -> tuple[int, int]:
@@ -61,8 +71,10 @@ def main() -> None:
     design_csv = os.environ.get("DESIGN_CSV", "group_outputs_humans_geode171/all_subjects.csv")
     design_kind = os.environ.get("DESIGN", "fixed")
     animal = design_kind == "animal"
-    groups = tuple(os.environ.get("GROUPS", "WT,SHANK3-HET,SHANK3-HOM" if animal else "ASD,TD,PMS").split(","))
-    t_sim = int(os.environ.get("T_SIM", "384" if animal else "256"))
+    marmoset = animal and SPECIES == "marmoset"
+    default_groups = "WT,Shank3" if marmoset else "WT,SHANK3-HET,SHANK3-HOM" if animal else "ASD,TD,PMS"
+    groups = tuple(os.environ.get("GROUPS", default_groups).split(","))
+    t_sim = int(os.environ.get("T_SIM", "512" if marmoset else "384" if animal else "256"))
     t_bucket = int(os.environ.get("T_BUCKET", "64")) or None
     n_cohorts = int(os.environ.get("N_COHORTS", "64"))
     kind = os.environ.get("KIND", "train")
@@ -82,7 +94,35 @@ def main() -> None:
 
     meta = {"model_name": model_name, "design_csv": design_csv}
     rng = np.random.default_rng(seed)
-    if design_kind == "fixed":
+    task = {}
+    if marmoset:
+        data_path = os.environ.get("DATA_PATH", "ALLspecies_trials_FINAL.csv.gz")
+        stages = tuple(os.environ.get("STAGES", "70-30:60-40:randomProb").split(":"))
+        min_trials = int(os.environ.get("MIN_TRIALS", "1"))
+        exclude = tuple(e for e in os.environ.get("EXCLUDE", "Nathanial").split(":") if e)
+        max_sessions = int(os.environ.get("MAX_SESSIONS", "0"))
+        per_stage = {}
+        for st in stages:
+            d = animal_design_from_data(data_path, data_path, stage=st, groups=groups, t_sim=t_sim,
+                                        min_trials=min_trials, specie="Marmoset", stage_col="stage",
+                                        exclude=exclude)
+            if max_sessions:
+                d = d.cap_sessions(max_sessions, np.random.default_rng(int(os.environ.get("DESIGN_SEED", "0"))))
+            per_stage[st] = d
+        dset = AnimalDesignSet.build(per_stage)
+        if kind == "local":
+            cond = np.full(n_cohorts, stages.index(os.environ["STAGE"]), dtype=np.int8)
+        else:
+            cond = np.full(n_cohorts, (chunk - 1) % len(stages), dtype=np.int8)
+        designs = [dset.designs[c] for c in cond]
+        task = {"p_success": [MARMOSET_STAGE_TASK[stages[c]][0] for c in cond],
+                "p_success_per_trial_fn": [MARMOSET_STAGE_TASK[stages[c]][1] for c in cond]}
+        meta.update({"design_csv": data_path, "design_set": dset.to_dict(), "stages": list(stages),
+                     "min_trials": min_trials, "exclude": list(exclude), "max_sessions": max_sessions,
+                     "n_pulses": max_num_pulses()})
+        layout_desc = (f"marmoset {[f'{st}:{d.group_counts()}/{d.n_sessions}' for st, d in per_stage.items()]} "
+                       f"conditions {np.bincount(cond, minlength=len(stages)).tolist()} P={max_num_pulses()}")
+    elif design_kind == "fixed":
         design = design_from_fit_csv(design_csv, groups=groups, t_sim=t_sim)
         designs = design
         meta["design"] = design.to_dict()
@@ -111,6 +151,7 @@ def main() -> None:
             design = design.cap_sessions(max_sessions, np.random.default_rng(int(os.environ.get("DESIGN_SEED", "0"))))
         designs = design
         p_success = STAGE_CAT_P_SUCCESS[stage]
+        task = {"p_success": p_success}
         meta.update({"design_csv": data_path, "design": design.to_dict(), "stage": stage,
                      "p_success": p_success, "n_pulses": max_num_pulses()})
         layout_desc = (f"animal {design.group_counts()} sessions={design.n_sessions} "
@@ -143,7 +184,9 @@ def main() -> None:
     t0 = time.time()
     if animal:
         out = simulate_animal_cohorts(model_name, hp, designs, n_cohorts, seed=seed, phi=phi,
-                                      t_bucket=t_bucket, p_success=p_success)
+                                      t_bucket=t_bucket, **task)
+        if marmoset:
+            out["condition"] = cond.astype(np.int8)
     else:
         out = simulate_cohorts(model_name, hp, designs, n_cohorts, seed=seed, phi=phi, t_bucket=t_bucket)
     path = os.path.join(out_dir, f"{kind}_{chunk:04d}.npz")

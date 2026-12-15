@@ -26,6 +26,7 @@ models/
 models_*/
 corpus/
 corpus_*/
+cohort_corpus*/
 
 # Run outputs
 logs/
@@ -35,7 +36,10 @@ group_outputs*/
 common_test_outputs/
 score_outputs/
 figures_*/
-vabs_outputs/
+vabs_outputs*/
+cohort_npe_runs/
+cohort_local/
+cohort_test_trials/
 vabs_bayes/
 model_comparison*/
 prior_predictive_outputs*/
