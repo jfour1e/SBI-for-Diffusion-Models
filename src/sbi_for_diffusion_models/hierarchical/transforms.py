@@ -123,8 +123,7 @@ def unconstrained_prior(model_name: str) -> UnconstrainedPrior:
         if cls not in _KIND_OF_DIST:
             raise RuntimeError(
                 f"{model_name}: prior component {dim} is {cls}, which is not Normal in "
-                f"unconstrained space. The hierarchical model assumes it is — see "
-                f"HIERARCHICAL_PLAN.md."
+                f"unconstrained space. The hierarchical model assumes it is."
             )
         kinds.append(_KIND_OF_DIST[cls])
         loc.append(float(np.asarray(dist.loc).ravel()[0]))

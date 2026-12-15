@@ -1,4 +1,4 @@
-"""Tests for the hierarchical-model scaffolding (Task 2 of HIERARCHICAL_PLAN.md).
+"""Tests for the hierarchical-model scaffolding.
 
 Covers the three things that would silently corrupt every downstream result if wrong:
 the unconstrained-space transforms, the extracted prior constants, and the analytic
@@ -29,9 +29,8 @@ from sbi_for_diffusion_models.hierarchical import (
 )
 from sbi_for_diffusion_models.hierarchical.stage1 import EPS_FRAC
 
-# The prior documented in HIERARCHICAL_PLAN.md for build_prior_theta_lapse_noleak_ar,
-# which BOTH the marmoset and human models use. Hardcoded here on purpose: this test is
-# what catches a change to priors.py that would silently invalidate the plan's numbers.
+# Expected constants of build_prior_theta_lapse_noleak_ar, used by the v1 marmoset and human
+# models. Hardcoded so that a change to priors.py fails this test.
 EXPECTED_AR_PRIOR = {
     "a0":      (0.0,  0.5,  "sigmoid"),
     "v":       (0.0,  0.5,  "exp"),
@@ -333,7 +332,7 @@ def test_robust_summary_trims_outliers_and_shrinks_variance():
 
 
 def test_robust_is_the_default():
-    """Pinned deliberately: Task 2 measured that raw covariance inflates a0 variance up to
+    """Pinned deliberately: raw covariance inflates a0 variance up to
     4.3x from outlier draws, so flipping this default back must break a test."""
     from sbi_for_diffusion_models.hierarchical import ROBUST_DEFAULT
 

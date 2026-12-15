@@ -123,7 +123,7 @@ def main() -> None:
     fmt(var_df, ["group", "param", "before_median", "before_fold", "before_sig",
                  "after_median", "after_fold", "after_sig", "after_p_dir", "verdict"])
 
-    print("\n=== TASK 3 HEADLINE CLAIMS ===")
+    print("\n=== HEADLINE CLAIMS ===")
     lines = []
     for kind, grp, par, desc in HEADLINE:
         src = mean_df if kind == "mean" else var_df

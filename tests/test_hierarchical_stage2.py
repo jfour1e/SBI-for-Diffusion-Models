@@ -1,4 +1,4 @@
-"""Tests for the stage-2 model, contrasts, and loaders (Task 3 of HIERARCHICAL_PLAN.md).
+"""Tests for the stage-2 model, contrasts, and loaders.
 
 Deliberately MCMC-free: these check the model's density and the contrast algebra directly,
 which is where a silent error would do real damage. Sampler behaviour is covered by SBC
@@ -297,7 +297,7 @@ def test_load_human_units_missing_table_is_an_error():
         load_human_units("definitely/not/a/dir", HUMAN_SPEC)
 
 
-# --------------------------------------------------- io: marmoset per-session (Task 4)
+# --------------------------------------------------- io: marmoset per-session
 
 # The whitespace key is real: four marmoset session_datetime values look like this, so the
 # writer/reader pair has to agree on how they become directory names.
@@ -344,7 +344,7 @@ def _write_session_outdir(tmp_path, sessions=None, *, write_posteriors=True, see
 
 
 def test_load_marmoset_session_units_carries_the_stage2_metadata(tmp_path):
-    """Task 5 consumes these units, not the CSV, so the meta must carry everything the
+    """Stage 2 consumes these units, not the CSV, so the meta must carry everything the
     three-level model indexes on: animal, group, stage, engagement, and trial count."""
     from sbi_for_diffusion_models.hierarchical import (
         MARMOSET_SPEC,
@@ -457,7 +457,7 @@ def test_load_marmoset_session_units_feeds_units_to_arrays(tmp_path):
     assert m.shape == (3, Dm) and S.shape == (3, Dm, Dm)
 
 
-# ------------------------------------------------- three-level model (Task 5, marmosets)
+# ------------------------------------------------- three-level model (marmosets)
 
 MPRIOR = unconstrained_prior("lapse_noleak_ar")
 DM = MPRIOR.n_dims

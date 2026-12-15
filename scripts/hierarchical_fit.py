@@ -414,7 +414,7 @@ def fit_three_level(spec, prior, H, jax, MCMC, NUTS, az):
         diagnostics=diag, identifiability=con, min_trials=MIN_TRIALS, exclude_animals=list(EXCLUDE_ANIMALS), only_stages=list(ONLY_STAGES),
         omitted_sessions_note=(
             "Stage 1 fitted 2123 of 2130 sessions; the 7 omissions all had <=12 trials and "
-            "none were engaged (posterior leakage, Task 4 Finding 5). They lean Shank3 "
+            "none were engaged (posterior leakage). They lean Shank3 "
             "(5 of 7, Fisher p=0.046) but are immaterial at this scale."
         ),
         **extra,

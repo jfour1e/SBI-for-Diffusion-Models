@@ -335,7 +335,7 @@ def run_fits() -> None:
                           reason="not fit and no reason recorded (INVESTIGATE)"))
 
     manifest = dict(
-        task="Task 4 — marmoset per-session stage 1 (HIERARCHICAL_PLAN.md)",
+        task="marmoset per-session stage 1",
         model_name=MODEL_NAME, model_dir=MODEL_DIR, model_file=MODEL_FILE,
         checkpoint=os.path.join(MODEL_DIR, MODEL_FILE),
         retrained=False, ppc=False,

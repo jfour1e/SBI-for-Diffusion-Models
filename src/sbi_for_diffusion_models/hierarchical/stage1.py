@@ -142,7 +142,7 @@ def divide_prior(
             raise ValueError(
                 f"full prior division leaves only {got:.4g} of the prior precision in the "
                 f"weakest direction (floor eps_frac={eps_frac:.4g}). Use mode='adaptive' "
-                f"or mode='none' — see HIERARCHICAL_PLAN.md."
+                f"or mode='none'."
             )
     else:
         lam = max_division_fraction(S, prior, eps_frac=eps_frac)
